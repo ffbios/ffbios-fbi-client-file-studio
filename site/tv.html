@@ -1686,7 +1686,31 @@ const CONFIG = {
       video.setAttribute("playsinline", "");
       video.preload = "auto";
       video.controls = true;               // native controls give viewers a seek bar for the replay
-      video.src = d.play_url;
+      // HLS replay (starts in a second or two even for an all-day broadcast);
+      // the MP4 is the fallback. Same player choice as live: hls.js, or the
+      // browser's own HLS player on iPhone/iPad.
+      const appleNative = (/iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1)) && video.canPlayType("application/vnd.apple.mpegurl");
+      if (d.hls_url && window.Hls && Hls.isSupported() && !appleNative) {
+        const hls = new Hls({ maxBufferLength: 30, maxMaxBufferLength: 60, backBufferLength: 30 });
+        const replayVideo = video;
+        let recovered = false;
+        hls.on(Hls.Events.ERROR, (e, x) => {
+          if (!x || !x.fatal) return;
+          if (x.type === Hls.ErrorTypes.MEDIA_ERROR && !recovered) { recovered = true; hls.recoverMediaError(); return; }
+          try { hls.destroy(); } catch (_) {}
+          if (window.__hls === hls) window.__hls = null;
+          if (video === replayVideo) { video.src = d.play_url; video.play().catch(() => {}); }
+        });
+        hls.loadSource(d.hls_url);
+        hls.attachMedia(video);
+        window.__hls = hls;
+      } else if (d.hls_url && appleNative) {
+        const replayVideo = video;
+        video.addEventListener("error", () => { if (video === replayVideo && video.src.indexOf(".m3u8") >= 0) { video.src = d.play_url; video.play().catch(() => {}); } }, { once: true });
+        video.src = d.hls_url;
+      } else {
+        video.src = d.play_url;
+      }
       player.insertBefore(video, player.querySelector(".badges"));
       $("offline").hidden = true;
       $("offBadge").hidden = true;

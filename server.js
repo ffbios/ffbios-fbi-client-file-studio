@@ -957,6 +957,12 @@ async function initDb(){
     ALTER TABLE stream_recordings ADD COLUMN IF NOT EXISTS is_merged boolean NOT NULL DEFAULT false;
     -- Title of the stream at the time of the broadcast (shown in Past broadcasts).
     ALTER TABLE stream_recordings ADD COLUMN IF NOT EXISTS title text;
+    -- Replays cut into HLS segments (fast start and seeking for long broadcasts).
+    ALTER TABLE stream_recordings ADD COLUMN IF NOT EXISTS hls_key text;
+    ALTER TABLE stream_recordings ADD COLUMN IF NOT EXISTS hls_state text;
+    ALTER TABLE stream_recordings ADD COLUMN IF NOT EXISTS hls_started_at timestamptz;
+    ALTER TABLE stream_recordings ADD COLUMN IF NOT EXISTS hls_attempts int NOT NULL DEFAULT 0;
+    ALTER TABLE stream_recordings ADD COLUMN IF NOT EXISTS hls_error text;
     UPDATE stream_recordings sr SET title=COALESCE(NULLIF(s.title,''),s.name) FROM streams s WHERE s.id=sr.stream_id AND sr.title IS NULL;
     CREATE TABLE IF NOT EXISTS stream_viewers(
       id uuid PRIMARY KEY,
@@ -1667,6 +1673,7 @@ async function drainRecordingOptimizeQueue(){
       const job=recordingOptimizeQueue.shift();
       try{
         if(job.merge)await mergeBroadcastSession(job.merge.stream_id,job.merge.session_id);
+        else if(job.hls)await buildReplayHls(job.hls,null);
         else await optimizeRecording(job.rec,job.localPath);
       }catch(e){console.error("Replay job crashed:",e?.message||e)}
     }
@@ -1737,8 +1744,78 @@ async function backfillRecordingOptimize(){
         AND NOT EXISTS(SELECT 1 FROM stream_recordings x WHERE x.session_id=sr.session_id AND (x.status IN ('recording','merging') OR (x.is_merged AND x.status='failed')))
       GROUP BY sr.stream_id,sr.session_id HAVING count(*)>=2 AND bool_and(sr.optimize_state='done')
       ORDER BY max(sr.ended_at) DESC LIMIT 1`,[RECORDING_OPTIMIZE_MIN_BYTES]);
-    if(m.rowCount)recordingOptimizeQueue.push({merge:m.rows[0]}),drainRecordingOptimizeQueue();
+    if(m.rowCount)return recordingOptimizeQueue.push({merge:m.rows[0]}),drainRecordingOptimizeQueue();
+    // Cut the playable replay of each finished broadcast into HLS segments:
+    // joined replays, and single recordings that will not be joined (no other
+    // unjoined piece in their broadcast). Joins build theirs straight away.
+    const h=await pool.query(`SELECT sr.id,sr.storage_key,sr.duration_seconds FROM stream_recordings sr
+      WHERE sr.status='completed' AND sr.optimize_state='done' AND sr.hls_key IS NULL AND sr.merged_into IS NULL
+        AND sr.size_bytes>=$1 AND sr.ended_at<now()-interval '15 minutes' AND sr.created_at>now()-interval '60 days'
+        AND (sr.hls_state IS NULL
+          OR (sr.hls_state='failed' AND sr.hls_attempts<3 AND sr.hls_started_at<now()-interval '30 minutes')
+          OR (sr.hls_state='working' AND sr.hls_started_at<now()-interval '3 hours'))
+        AND (sr.is_merged OR sr.session_id IS NULL OR NOT EXISTS(SELECT 1 FROM stream_recordings x
+          WHERE x.session_id=sr.session_id AND x.id<>sr.id AND x.merged_into IS NULL AND NOT x.is_merged
+            AND (x.status IN ('recording','merging') OR (x.status='completed' AND x.size_bytes>=$1))))
+      ORDER BY sr.ended_at DESC LIMIT 1`,[RECORDING_OPTIMIZE_MIN_BYTES]);
+    if(h.rowCount)recordingOptimizeQueue.push({hls:h.rows[0]}),drainRecordingOptimizeQueue();
   }catch(e){console.warn("Replay backfill check failed:",e?.message||e)}
+}
+// ---- Replay HLS -------------------------------------------------------------
+// A long MP4 replay must load its whole index (30 MB for 7.5 hours) before the
+// first frame, which took ~30 s. As HLS (6-second fMP4 segments, no
+// re-encode) the player needs a small playlist, the init segment and one
+// segment to start, and a seek fetches a single segment.
+const REPLAY_HLS_SECONDS=6;
+async function claimReplayHls(id){
+  const r=await pool.query(`UPDATE stream_recordings SET hls_state='working',hls_started_at=now(),hls_attempts=hls_attempts+1
+    WHERE id=$1 AND status='completed' AND hls_key IS NULL AND (hls_state IS NULL OR hls_state='failed'
+      OR (hls_state='working' AND hls_started_at<now()-interval '3 hours')) RETURNING id`,[id]);
+  return r.rowCount>0;
+}
+function replayHlsPlaylistSeconds(text){
+  let s=0;for(const m of String(text).matchAll(/#EXTINF:([\d.]+)/g))s+=Number(m[1]);return s;
+}
+async function buildReplayHls(rec,localPath){
+  const work=path.join(RECORDING_TMP_DIR,"hls-"+rec.id),outDir=path.join(work,"out");
+  const src=localPath||path.join(work,"source.mp4");
+  const t0=Date.now();
+  try{
+    if(!(await claimReplayHls(rec.id)))return;
+    await fsp.mkdir(outDir,{recursive:true});
+    if(!localPath){
+      const get=await s3.send(new GetObjectCommand({Bucket:bucket(),Key:rec.storage_key}),{abortSignal:AbortSignal.timeout(60*60*1000)});
+      await require("stream/promises").pipeline(get.Body,fs.createWriteStream(src));
+    }
+    const r=await runFfmpeg(["-hide_banner","-loglevel","error","-y","-i",src,"-map","0","-c","copy",
+      "-f","hls","-hls_time",String(REPLAY_HLS_SECONDS),"-hls_playlist_type","vod","-hls_segment_type","fmp4",
+      "-hls_fmp4_init_filename","init.mp4","-hls_segment_filename",path.join(outDir,"seg_%05d.m4s"),path.join(outDir,"index.m3u8")],3*3600*1000);
+    if(r.code!==0)throw new Error("HLS cut failed: "+String(r.stderr||"").slice(-500));
+    // Store the playlist with bare file names; the server adds the viewer ticket.
+    const playlist=(await fsp.readFile(path.join(outDir,"index.m3u8"),"utf8")).split(/\r?\n/).map(l=>{
+      if(!l.trim())return l;
+      if(l.startsWith("#"))return l.replace(/URI="([^"]+)"/g,(m,v)=>'URI="'+path.basename(v)+'"');
+      return path.basename(l.trim());
+    }).join("\n");
+    const segments=playlist.split("\n").filter(l=>l.trim()&&!l.startsWith("#"));
+    const seconds=replayHlsPlaylistSeconds(playlist),expect=Number(rec.duration_seconds)||0;
+    if(!segments.length)throw new Error("HLS cut produced no segments");
+    if(expect>0&&Math.abs(seconds-expect)>Math.max(10,expect*0.005))throw new Error("HLS length "+Math.round(seconds)+"s does not match the replay ("+Math.round(expect)+"s)");
+    const prefix=path.posix.join(path.posix.dirname(rec.storage_key),"hls")+"/";
+    const files=["init.mp4",...segments];
+    let next=0;
+    const worker=async()=>{while(next<files.length){const f=files[next++];
+      await s3.send(new PutObjectCommand({Bucket:bucket(),Key:prefix+f,Body:await fsp.readFile(path.join(outDir,f)),ContentType:f.endsWith(".m4s")?"video/iso.segment":"video/mp4",CacheControl:"private, max-age=31536000"}));}};
+    await Promise.all(Array.from({length:8},worker));
+    await s3.send(new PutObjectCommand({Bucket:bucket(),Key:prefix+"index.m3u8",Body:playlist,ContentType:"application/vnd.apple.mpegurl",CacheControl:"private, max-age=31536000"}));
+    await pool.query("UPDATE stream_recordings SET hls_key=$2,hls_state='done',hls_error=NULL WHERE id=$1",[rec.id,prefix+"index.m3u8"]);
+    console.log("Replay HLS ready:",JSON.stringify({recordingId:rec.id,segments:segments.length,seconds:Math.round(seconds),ms:Date.now()-t0}));
+  }catch(e){
+    console.error("Replay HLS failed:",JSON.stringify({recordingId:rec.id,error:String(e?.message||e).slice(0,500)}));
+    await pool.query("UPDATE stream_recordings SET hls_state='failed',hls_error=$2 WHERE id=$1",[rec.id,String(e?.message||e).slice(0,1000)]).catch(()=>{});
+  }finally{
+    await fsp.rm(work,{recursive:true,force:true}).catch(()=>{});
+  }
 }
 function mergeTimer(streamId,sessionId){
   // Wait past the 10-minute reconnect window before joining a broadcast.
@@ -1808,6 +1885,8 @@ async function mergeBroadcastSession(streamId,sessionId){
     await new Upload({client:s3,params:{Bucket:bucket(),Key:storageKey,Body:fs.createReadStream(out),ContentType:"video/mp4",CacheControl:"private, max-age=31536000"},queueSize:2,partSize:64*1024*1024,leavePartsOnError:false}).done();
     await pool.query("UPDATE stream_recordings SET status='completed',optimize_state='done',size_bytes=$2,duration_seconds=$3 WHERE id=$1",[id,st.size,duration]);
     console.log("Broadcast joined:",JSON.stringify({recordingId:id,streamId,pieces:pieces.length,seconds:Math.round(duration),bytes:st.size,ms:Date.now()-t0}));
+    // Cut the joined replay into HLS from the local copy (no second download).
+    await buildReplayHls({id,storage_key:storageKey,duration_seconds:duration},out);
   }catch(e){
     console.error("Broadcast join failed:",JSON.stringify({recordingId:id,streamId,pieces:pieces.length,error:String(e?.message||e).slice(0,500)}));
     await pool.query("UPDATE stream_recordings SET merged_into=NULL WHERE merged_into=$1",[id]).catch(()=>{});
@@ -4474,7 +4553,12 @@ app.get("/api/public/stream/:token/replay",async(req,res)=>{
     // latest broadcast (recordings within 12h of the newest attempt) so an old
     // event's replay is never shown for a newer broadcast that failed.
     const tq=Date.now();
-    const q=await pool.query(`SELECT id,filename,status,size_bytes,started_at,ended_at,created_at,storage_key,error,
+    // ?recordingId= asks for one saved recording (Past broadcasts links).
+    const wanted=String(req.query.recordingId||"").trim();
+    const q=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(wanted)
+      ? await pool.query(`SELECT id,filename,status,size_bytes,started_at,ended_at,created_at,storage_key,error,hls_key,false AS recorder_alive
+          FROM stream_recordings WHERE stream_id=$1 AND id=$2 LIMIT 1`,[stream.id,wanted])
+      : await pool.query(`SELECT id,filename,status,size_bytes,started_at,ended_at,created_at,storage_key,error,hls_key,
         (status='recording' AND COALESCE(heartbeat_at,started_at)>now()-interval '90 seconds') AS recorder_alive
       FROM stream_recordings WHERE stream_id=$1
         AND created_at>=(SELECT max(created_at)-interval '12 hours' FROM stream_recordings WHERE stream_id=$1)
@@ -4508,7 +4592,8 @@ app.get("/api/public/stream/:token/replay",async(req,res)=>{
     // Never hand out the storage link: it downloads the whole MP4. Viewers play
     // through replay/file, which streams it in small, rate-limited pieces.
     const play_url="/api/public/stream/"+encodeURIComponent(req.params.token)+"/replay/file?recordingId="+encodeURIComponent(recording.id);
-    res.json({available:true,status:"completed",play_url,recording:{id:recording.id,filename:recording.filename,size_bytes:total,started_at:recording.started_at,ended_at:recording.ended_at}});
+    const hls_url=recording.hls_key?"/api/public/stream/"+encodeURIComponent(req.params.token)+"/replay/hls/"+recording.id+"/index.m3u8":null;
+    res.json({available:true,status:"completed",play_url,hls_url,recording:{id:recording.id,filename:recording.filename,size_bytes:total,started_at:recording.started_at,ended_at:recording.ended_at}});
   }catch(e){
     console.error("Public replay load failed:",e?.stack||e);
     res.status(500).json({error:"Could not load the stream replay."});
@@ -4623,6 +4708,61 @@ app.get("/api/public/stream/:token/replay/file",async(req,res)=>{
     console.error("Public replay file failed:",e?.stack||e);
     if(!res.headersSent)res.status(502).json({error:"Could not play the stream replay."});
     else res.end();
+  }
+});
+
+// Replay as HLS. The playlist hands out a viewer ticket that every segment
+// URL must carry (like live playback), only FBI pages may play it, and each
+// viewer is held to a few times the playback rate, so ripping stays slow.
+const replayHlsRows=new Map(),replayHlsPlaylists=new Map();
+app.get("/api/public/stream/:token/replay/hls/:recordingId/:file",async(req,res)=>{
+  setPublicHlsCors(req,res);
+  try{
+    const token=String(req.params.token||""),rid=String(req.params.recordingId||""),file=String(req.params.file||"");
+    if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rid)||!/^(index\.m3u8|init\.mp4|seg_\d{5,6}\.m4s)$/.test(file))return res.status(404).end();
+    if(!isViewerPlayback(req,["empty","video","audio"]))return res.status(403).json({error:"Replays can only be watched at live.fbigh.com/tv."});
+    if(file!=="index.m3u8"&&!viewerTicketOk(token,req.query.vt))return res.status(403).json({error:"This video link has expired. Reload the page to keep watching."});
+    const ck=token+"|"+rid;let row=replayHlsRows.get(ck);
+    if(!row||Date.now()-row.at>60000){
+      const s=await publicStreamByToken(token);
+      if(!s.rowCount)return res.status(404).end();
+      const q=await pool.query("SELECT id,hls_key,size_bytes,duration_seconds FROM stream_recordings WHERE id=$1 AND stream_id=$2 AND status='completed' AND hls_key IS NOT NULL",[rid,s.rows[0].id]);
+      if(!q.rowCount)return res.status(404).end();
+      row={...q.rows[0],at:Date.now()};replayHlsRows.set(ck,row);
+      if(replayHlsRows.size>2000)for(const [k,v] of replayHlsRows)if(Date.now()-v.at>60000)replayHlsRows.delete(k);
+    }
+    const prefix=String(row.hls_key).replace(/index\.m3u8$/,"");
+    if(file==="index.m3u8"){
+      let pl=replayHlsPlaylists.get(row.hls_key);
+      if(!pl||Date.now()-pl.at>600000){
+        const get=await replayS3.send(new GetObjectCommand({Bucket:bucket(),Key:row.hls_key}),{abortSignal:AbortSignal.timeout(10000)});
+        pl={text:Buffer.from(await get.Body.transformToByteArray()).toString("utf8"),at:Date.now()};
+        replayHlsPlaylists.set(row.hls_key,pl);
+        if(replayHlsPlaylists.size>200)for(const [k,v] of replayHlsPlaylists)if(Date.now()-v.at>600000)replayHlsPlaylists.delete(k);
+      }
+      const vt=encodeURIComponent(viewerTicket(token));
+      const text=pl.text.split(/\r?\n/).map(l=>{
+        if(!l.trim())return l;
+        if(l.startsWith("#"))return l.replace(/URI="([^"?]+)"/g,(m,v)=>'URI="'+v+"?vt="+vt+'"');
+        return l.trim()+"?vt="+vt;
+      }).join("\n");
+      return res.status(200).set("Cache-Control","no-store").type("application/vnd.apple.mpegurl").send(text);
+    }
+    const get=await replayS3.send(new GetObjectCommand({Bucket:bucket(),Key:prefix+file}),{abortSignal:AbortSignal.timeout(30000)});
+    const len=Number(get.ContentLength||0);
+    const seconds=Number(row.duration_seconds)||0,total=Number(row.size_bytes)||0;
+    const bytesPerSec=seconds>60&&total>0?Math.max(512*1024,3*total/seconds):1024*1024;
+    const viewerIp=String(req.headers["cf-connecting-ip"]||clientIp(req));
+    if(!await replayThrottle(viewerIp+"|hls|"+rid,bytesPerSec,len)){
+      try{get.Body.destroy()}catch{}
+      return res.status(429).set("Retry-After","10").json({error:"Too many replay requests. Please wait a moment."});
+    }
+    res.status(200).set({"Content-Type":file.endsWith(".m4s")?"video/iso.segment":"video/mp4","Content-Length":String(len),"Cache-Control":"private, max-age=3600"});
+    get.Body.pipe(res);
+  }catch(e){
+    if(e?.name==="NoSuchKey"||e?.$metadata?.httpStatusCode===404)return res.status(404).end();
+    console.error("Public replay HLS failed:",e?.message||e);
+    if(!res.headersSent)res.status(502).json({error:"Could not play the stream replay."});else res.end();
   }
 });
 
@@ -5181,6 +5321,31 @@ if(emojiOpen&&emojiPicker){
 }
 function clearPlayer(){if(player){try{player.destroy()}catch{}player=null}try{video.pause();video.removeAttribute("src");video.load()}catch{}}
 function startPlayer(){replayMode=false;clearPlayer();offline.style.display="none";video.style.display="block";video.muted=true;streamState.textContent="Connecting…";if(window.Hls&&Hls.isSupported()){player=new Hls({enableWorker:true,lowLatencyMode:false,liveSyncDurationCount:4,liveMaxLatencyDurationCount:12,maxLiveSyncPlaybackRate:1.08,maxBufferLength:45,maxMaxBufferLength:90,backBufferLength:60,maxBufferHole:0.5,liveSyncOnStallIncrease:2});let retryTimer=0;player.on(Hls.Events.ERROR,function(_,data){if(!data)return;if(data.fatal&&data.type===Hls.ErrorTypes.NETWORK_ERROR){streamState.textContent="Network recovery…";try{player.startLoad(-1);return}catch{}}if(data.fatal&&data.type===Hls.ErrorTypes.MEDIA_ERROR){streamState.textContent="Recovering playback…";try{player.recoverMediaError();return}catch{}}if(data.fatal){streamState.textContent="Reconnecting…";clearTimeout(retryTimer);retryTimer=setTimeout(()=>{if(live)startPlayer()},1200)}});player.on(Hls.Events.MANIFEST_PARSED,function(){streamState.textContent="Live playback";video.play().catch(()=>{})});player.on(Hls.Events.BUFFER_STALLED_ERROR,function(){streamState.textContent="Buffering…"});player.on(Hls.Events.FRAG_BUFFERED,function(){if(streamState.textContent!=="Live playback")streamState.textContent="Live playback"});player.loadSource(hlsUrl);player.attachMedia(video);return}video.src=hlsUrl;video.play().catch(()=>{});streamState.textContent="Live playback"}
+// Replays play as HLS when the server has cut them into segments (starts in a
+// second or two, even for an 8-hour broadcast), with the MP4 as fallback.
+function fbiStartReplaySource(d,mp4Src){
+  video.onerror=null;
+  const mp4=function(){
+    if(player){try{player.destroy()}catch{}player=null}
+    video.onerror=null;video.src=(d&&d.play_url)||mp4Src;video.load();video.play().catch(()=>{});
+  };
+  const appleNative=(/iPhone|iPad|iPod/.test(navigator.userAgent)||(/Macintosh/.test(navigator.userAgent)&&navigator.maxTouchPoints>1))&&video.canPlayType("application/vnd.apple.mpegurl");
+  if(d&&d.hls_url&&window.Hls&&Hls.isSupported()&&!appleNative){
+    let recovered=false;
+    player=new Hls({enableWorker:true,maxBufferLength:30,maxMaxBufferLength:60,backBufferLength:30});
+    player.on(Hls.Events.ERROR,function(_,e){
+      if(!e||!e.fatal)return;
+      if(e.type===Hls.ErrorTypes.MEDIA_ERROR&&!recovered){recovered=true;try{player.recoverMediaError();return}catch{}}
+      mp4();
+    });
+    player.loadSource(d.hls_url);player.attachMedia(video);
+    return;
+  }
+  if(d&&d.hls_url&&appleNative){video.onerror=mp4;video.src=d.hls_url;video.load();return}
+  // MP4: replay/file; if it cannot be played, retry once through the proxy flag.
+  video.onerror=function(){video.onerror=null;video.src=mp4Src+(mp4Src.includes("?")?"&":"?")+"proxy=1";video.load();video.play().catch(()=>{})};
+  video.src=(d&&d.play_url)||mp4Src;video.load();
+}
 async function loadReplay(){
   try{
     const r=await fetch("/api/public/stream/"+encodeURIComponent(token)+"/replay",{cache:"no-store"});
@@ -5225,16 +5390,7 @@ async function loadReplay(){
     const replayRecordingId=d.recording&&d.recording.id?encodeURIComponent(d.recording.id):"";
     const proxySrc="/api/public/stream/"+encodeURIComponent(token)+"/replay/file"+(replayRecordingId?"?recordingId="+replayRecordingId:"");
     if(window.fbiReplayId!==(d.recording&&d.recording.id)){window.fbiReplayId=d.recording&&d.recording.id;setTimeout(()=>{try{loadPastBroadcasts();loadComments()}catch{}},0)}
-    // Play straight from storage with the signed link; fall back to the
-    // server proxy only if the direct link cannot be played.
-    video.onerror=null;
-    if(d.play_url){
-      video.onerror=function(){video.onerror=null;video.src=proxySrc+(proxySrc.includes("?")?"&":"?")+"proxy=1";video.load();video.play().catch(()=>{})};
-      video.src=d.play_url;
-    }else{
-      video.src=proxySrc;
-    }
-    video.load();
+    fbiStartReplaySource(d,proxySrc);
     statusEl.textContent="REPLAY";
     statusEl.className="badge live";
     viewers.textContent="Replay of the completed broadcast";
