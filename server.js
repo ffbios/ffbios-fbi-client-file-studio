@@ -5221,6 +5221,9 @@ updateMobileViewerUi();refresh();loadComments();loadPastBroadcasts();setInterval
     unsent+=n;render();if(!sendTimer)sendTimer=setTimeout(send,1200);
   }
   window.fbiLike=like;
+  // Keep the tap area over the picture only, never over the video controls bar.
+  function fitLayer(){var top=video.offsetTop,h=video.offsetHeight;layer.style.top=top+"px";layer.style.bottom="auto";layer.style.height=Math.max(0,h-58)+"px";stream.style.bottom=(player.offsetHeight-top-h+64)+"px";}
+  fitLayer();window.addEventListener("resize",fitLayer);video.addEventListener("loadedmetadata",fitLayer);if(window.ResizeObserver)new ResizeObserver(fitLayer).observe(video);
   layer.addEventListener("pointerdown",function(e){
     var r=player.getBoundingClientRect();heartAt(e.clientX-r.left,e.clientY-r.top,false);
     for(var i=0;i<2;i++)setTimeout(streamHeart,i*120);
