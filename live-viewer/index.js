@@ -58,16 +58,23 @@ const WATCH_ACTIONS =
   '<button type="button" class="lv-chip" id="lvShare">Share</button></div>';
 
 // Plays one specific saved recording when the page is opened as
-// /watch/<token>?recording=<id>. Uses the existing replay/file endpoint. When
-// the parameter is absent, pinnedPlay() returns false and nothing changes.
+// /watch/<token>?recording=<id>. Plays the recording's HLS replay when it
+// has one (fbiStartReplaySource, defined by the watch page), else the MP4
+// through replay/file. When the parameter is absent, pinnedPlay() returns
+// false and nothing changes.
 const PINNED_JS = `const pinnedRecording=(new URLSearchParams(location.search).get("recording")||"").trim();let pinnedStarted=false;
 function pinnedPlay(){
   if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(pinnedRecording))return false;
   if(pinnedStarted)return true;
   pinnedStarted=true;replayMode=true;clearPlayer();offline.style.display="none";video.style.display="block";video.muted=false;
-  video.src="/api/public/stream/"+encodeURIComponent(token)+"/replay/file?recordingId="+encodeURIComponent(pinnedRecording);
-  video.load();statusEl.textContent="SAVED REPLAY";statusEl.className="badge live";viewers.textContent="Replay of a saved broadcast";streamState.textContent="Replay playback";
-  video.play().catch(function(){});return true;
+  const mp4Src="/api/public/stream/"+encodeURIComponent(token)+"/replay/file?recordingId="+encodeURIComponent(pinnedRecording);
+  const start=function(d){fbiStartReplaySource(d,mp4Src);video.play().catch(function(){})};
+  fetch("/api/public/stream/"+encodeURIComponent(token)+"/replay?recordingId="+encodeURIComponent(pinnedRecording),{cache:"no-store"})
+    .then(function(r){return r.json()})
+    .then(function(d){start(d&&d.available&&d.recording&&d.recording.id===pinnedRecording?d:{})})
+    .catch(function(){start({})});
+  statusEl.textContent="SAVED REPLAY";statusEl.className="badge live";viewers.textContent="Replay of a saved broadcast";streamState.textContent="Replay playback";
+  return true;
 }
 `;
 
