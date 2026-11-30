@@ -68,7 +68,7 @@ function pinnedPlay(){
   if(pinnedStarted)return true;
   pinnedStarted=true;replayMode=true;clearPlayer();offline.style.display="none";video.style.display="block";video.muted=false;
   const mp4Src="/api/public/stream/"+encodeURIComponent(token)+"/replay/file?recordingId="+encodeURIComponent(pinnedRecording);
-  const start=function(d){fbiStartReplaySource(d,mp4Src);video.play().catch(function(){})};
+  const start=function(d){window.fbiReplayStarted=d&&d.recording&&d.recording.started_at;fbiStartReplaySource(d,mp4Src);video.play().catch(function(){})};
   fetch("/api/public/stream/"+encodeURIComponent(token)+"/replay?recordingId="+encodeURIComponent(pinnedRecording),{cache:"no-store"})
     .then(function(r){return r.json()})
     .then(function(d){start(d&&d.available&&d.recording&&d.recording.id===pinnedRecording?d:{})})
