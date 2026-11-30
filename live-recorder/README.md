@@ -11,4 +11,4 @@ The recorder only redeploys when a file in this folder changes (Railway watch
 pattern `/live-recorder/**`). To ship recorder changes made in `server.js`,
 make sure nobody is live, then bump the version below and push.
 
-recorder-version: 1
+recorder-version: 2

@@ -1607,6 +1607,7 @@ const streamRecordingRetryAt=new Map();
 const streamRecordingFailures=new Map();
 const RECORDING_HEARTBEAT_MS=10000;
 const RECORDING_STALE_MS=45000;
+const RECORDING_STALL_MS=60000;   // no new video for this long = the recorder is stuck
 const RECORDING_MIN_BYTES=64*1024;
 const RECORDING_OPTIMIZE_MIN_BYTES=256*1024;
 const RECORDING_TMP_DIR=path.join(require("os").tmpdir(),"fbi-recordings");
@@ -1777,20 +1778,45 @@ async function mergeBroadcastSession(streamId,sessionId){
     await fsp.rm(work,{recursive:true,force:true}).catch(()=>{});
   }
 }
-if(String(process.env.RECORDER_ROLE||"").trim().toLowerCase()!=="off"){
+// RECORDER_ROLE: "only" = the dedicated recorder service (records and
+// post-processes replays), "off" = web services that must not record (so a
+// website deploy never interrupts a recording), "on" = do both.
+// Unset: do both when run locally, but NOT on Railway. On 30 Nov 2026 the web
+// services had no RECORDER_ROLE, so a website container recorded the event;
+// two website deploys (16:49, 17:18) killed it mid-recording and ~6.5 hours of
+// the broadcast were lost. On Railway only a service that says so records.
+const RECORDER_ROLE=String(process.env.RECORDER_ROLE||"").trim().toLowerCase();
+const ON_RAILWAY=!!(process.env.RAILWAY_ENVIRONMENT||process.env.RAILWAY_ENVIRONMENT_NAME||process.env.RAILWAY_SERVICE_ID);
+const RECORDER_ENABLED=RECORDER_ROLE==="only"||RECORDER_ROLE==="on"||(!RECORDER_ROLE&&!ON_RAILWAY);
+console.log("Recorder role:",RECORDER_ROLE||"(unset)",RECORDER_ENABLED?"- this service records live broadcasts":"- this service does not record");
+if(RECORDER_ENABLED){
   setTimeout(()=>{backfillRecordingOptimize();const t=setInterval(backfillRecordingOptimize,2*60*1000);if(t.unref)t.unref()},90*1000).unref?.();
 }
 const streamStatusRefreshes=new Map();
 const streamOfflineSince=new Map();
 const STREAM_OFFLINE_GRACE_MS=15000;
 
-// RECORDER_ROLE: "only" = the dedicated recorder service (records and
-// post-processes replays), "off" = web services that must not record (so a
-// website deploy never interrupts a recording). Unset = do both (default).
-const RECORDER_ROLE=String(process.env.RECORDER_ROLE||"").trim().toLowerCase();
-const RECORDER_ENABLED=RECORDER_ROLE!=="off";
-if(RECORDER_ROLE)console.log("Recorder role:",RECORDER_ROLE);
+// Save what has been recorded when the container is asked to stop (a deploy,
+// a restart). Without this the in-progress piece was simply killed: its
+// storage upload never completed and the footage was gone. Each recording is
+// stopped cleanly (FFmpeg finishes the file, the upload completes, the row is
+// marked completed) and is then joined with the rest of the broadcast.
+let shuttingDown=false;
+async function saveRecordingsAndExit(signal){
+  if(shuttingDown)return;
+  shuttingDown=true;
+  const ids=[...activeStreamRecordings.keys()];
+  console.log("Shutdown ("+signal+"): saving "+ids.length+" active recording(s) before exit.");
+  const hardStop=setTimeout(()=>{console.error("Shutdown: recordings did not finish saving in time.");process.exit(0)},25000);
+  try{await Promise.allSettled(ids.map(id=>stopStreamRecording(id)))}catch{}
+  clearTimeout(hardStop);
+  process.exit(0);
+}
+if(RECORDER_ENABLED){
+  for(const sig of ["SIGTERM","SIGINT"])process.on(sig,()=>{saveRecordingsAndExit(sig)});
+}
 async function startStreamRecording(row){
+  if(shuttingDown)return;
   if(!RECORDER_ENABLED)return;
   if(!row?.id||activeStreamRecordings.has(row.id)||!row.record_enabled||!ffmpegPath||!s3Ready())return;
   if(Date.now()<(streamRecordingRetryAt.get(row.id)||0))return;
@@ -1826,8 +1852,15 @@ async function startStreamRecordingImpl(row){
     throw e;
   }
 
+  // HLS input safety: FFmpeg's defaults wait forever on a network read
+  // (rw_timeout 0) and re-poll an unchanging playlist 1000 times, so one hung
+  // connection to the ingest server froze the recording for hours. Give up on
+  // a dead read after 15 s and on a playlist that stops moving after ~20
+  // polls; FFmpeg then exits, the piece is saved and a new one starts.
+  const hlsSafety=input.startsWith("http")?["-rw_timeout","15000000","-m3u8_hold_counters","20","-seg_max_retry","3"]:[];
   const proc=spawn(ffmpegPath,[
     "-hide_banner","-loglevel","warning",
+    ...hlsSafety,
     "-i",input,
     "-map","0:v:0","-map","0:a:0?",
     "-c:v","libx264","-preset","veryfast","-crf","20","-maxrate","8M","-bufsize","16M",
@@ -1859,7 +1892,24 @@ async function startStreamRecordingImpl(row){
     leavePartsOnError:false
   }).done();
 
+  // Stall watchdog. The heartbeat only proved the Node process was alive, not
+  // that video was arriving: on 30 Nov 2026 FFmpeg stopped producing output at
+  // ~14:59 while the stream stayed live, and the heartbeat kept the dead
+  // recording "alive" until 16:49. If the file stops growing, end this piece
+  // (everything written so far is kept) and let the stream monitor start a new
+  // one; the pieces are joined into one replay after the broadcast.
+  let lastBytes=0,lastGrowthAt=Date.now();
   const heartbeat=setInterval(()=>{
+    if(bytes>lastBytes){lastBytes=bytes;lastGrowthAt=Date.now()}
+    else if(!active.stopRequested&&!active.stalled&&Date.now()-lastGrowthAt>RECORDING_STALL_MS){
+      active.stalled=true;
+      console.error("Stream recording stalled, starting a new piece:",JSON.stringify({
+        streamId:row.id,recordingId:id,bytes,silentSeconds:Math.round((Date.now()-lastGrowthAt)/1000),stderr:stderr.slice(-1500)
+      }));
+      try{proc.kill("SIGINT")}catch{}
+      const hard=setTimeout(()=>{if(proc.exitCode===null&&proc.signalCode===null){try{proc.kill("SIGKILL")}catch{}}},8000);
+      if(hard.unref)hard.unref();
+    }
     pool.query("UPDATE stream_recordings SET heartbeat_at=now(),size_bytes=$2 WHERE id=$1 AND status='recording'",[id,bytes])
       .catch(e=>console.warn("Recording heartbeat failed:",e?.message||e));
   },RECORDING_HEARTBEAT_MS);
@@ -1906,7 +1956,7 @@ async function startStreamRecordingImpl(row){
     return finalizePromise;
   };
 
-  const active={id,proc,stopRequested:false,finish:()=>finalize("completed","")};
+  const active={id,proc,stopRequested:false,stalled:false,finish:()=>finalize("completed","")};
   activeStreamRecordings.set(row.id,active);
 
   proc.on("error",async err=>{
@@ -1921,7 +1971,7 @@ async function startStreamRecordingImpl(row){
     // when the live playlist disappears because the broadcaster stopped. The
     // output is fragmented MP4, so everything written so far is playable:
     // keep any real recording instead of throwing the broadcast away.
-    const normalStop=active.stopRequested;
+    const normalStop=active.stopRequested||active.stalled;
     const status=(bytes>=RECORDING_MIN_BYTES||(bytes>0&&(code===0||normalStop)))?"completed":"failed";
     const failure=status==="failed"
       ?(stderr||((code===null?"FFmpeg was terminated by signal "+String(signal||"unknown"):"FFmpeg exited with code "+String(code))+"; bytes captured: "+bytes))
@@ -5119,6 +5169,15 @@ async function loadReplay(){
     }
     replayPending=false;
     clearTimeout(replayTimer);
+    // refresh() runs every 15 seconds while the stream is offline. If this
+    // replay is already loaded, leave the player alone: reloading it here sent
+    // viewers back to 0:00 every 15 seconds, so only the first ~14 seconds of
+    // a broadcast could ever be watched.
+    if(replayMode&&d.recording&&d.recording.id&&window.fbiReplayId===d.recording.id&&video.currentSrc&&!video.error){
+      video.style.display="block";
+      offline.style.display="none";
+      return true;
+    }
     replayMode=true;
     clearPlayer();
     video.style.display="block";
