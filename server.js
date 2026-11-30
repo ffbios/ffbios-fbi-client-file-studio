@@ -4740,6 +4740,175 @@ app.get("/live/:id",admin,async(req,res)=>{
   }
 });
 
+// ---- Live likes, trending and "trending" notifications ----------------------
+// Viewers tap the video to send likes. Taps are batched by the page, summed
+// in memory here and written to Postgres every few seconds, so hundreds of
+// viewers tapping cost a handful of queries. Likes count per broadcast
+// (streams.session_id). A broadcast that passes LIVE_TRENDING_LIKES sends one
+// notification to viewers who opted in ("Notify me when FBI Live is trending").
+const LIVE_TRENDING_LIKES=Math.max(10,Number(process.env.LIVE_TRENDING_LIKES||200));
+const LIVE_TRENDING_CARD_LIKES=Math.max(1,Number(process.env.LIVE_TRENDING_CARD_LIKES||25));
+const LIVE_TRENDING_PUSH_GAP_MS=2*60*60*1000;   // at most one trending alert every 2 hours
+let liveLikesSchema=null;
+function ensureLiveLikesSchema(){
+  if(!liveLikesSchema)liveLikesSchema=pool.query(`
+    CREATE TABLE IF NOT EXISTS stream_session_likes(
+      stream_id text NOT NULL,
+      session_key text NOT NULL,
+      likes bigint NOT NULL DEFAULT 0,
+      notified_at timestamptz,
+      updated_at timestamptz NOT NULL DEFAULT now(),
+      PRIMARY KEY(stream_id,session_key));
+    CREATE TABLE IF NOT EXISTS live_push_subscriptions(
+      id uuid PRIMARY KEY,
+      endpoint text UNIQUE NOT NULL,
+      p256dh text NOT NULL,
+      auth text NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now());`).catch(e=>{liveLikesSchema=null;throw e;});
+  return liveLikesSchema;
+}
+const liveLikes=new Map();   // streamId|sessionKey -> {streamId,sessionKey,token,title,total,pending,loading,notified}
+function liveLikeKey(row){return String(row.id)+"|"+String(row.session_id||"none");}
+async function liveLikeEntry(row){
+  const key=liveLikeKey(row);let e=liveLikes.get(key);
+  if(!e){
+    e={streamId:String(row.id),sessionKey:String(row.session_id||"none"),token:String(row.viewer_token||""),title:String(row.title||row.name||"FBI Live"),total:0,pending:0,notified:false,touched:Date.now()};
+    liveLikes.set(key,e);
+    e.loading=ensureLiveLikesSchema()
+      .then(()=>pool.query("SELECT likes,notified_at FROM stream_session_likes WHERE stream_id=$1 AND session_key=$2",[e.streamId,e.sessionKey]))
+      .then(r=>{if(r.rows[0]){e.total+=Number(r.rows[0].likes||0);e.notified=!!r.rows[0].notified_at;}})
+      .catch(err=>console.warn("Live likes load failed:",err?.message||err))
+      .finally(()=>{e.loading=null;});
+  }
+  if(e.loading)await e.loading;
+  e.touched=Date.now();e.title=String(row.title||row.name||e.title);e.token=String(row.viewer_token||e.token);
+  return e;
+}
+const liveLikeRate=new Map();
+function liveLikeAllowed(id,max){
+  const now=Date.now(),w=liveLikeRate.get(id);
+  if(!w||now-w.at>2000){liveLikeRate.set(id,{at:now,n:1});if(liveLikeRate.size>20000)for(const [k,v] of liveLikeRate)if(now-v.at>10000)liveLikeRate.delete(k);return true;}
+  if(w.n>=max)return false;w.n++;return true;
+}
+app.post("/api/public/stream/:token/like",async(req,res)=>{
+  try{
+    const r=await publicStreamByToken(req.params.token);
+    if(!r.rowCount)return res.status(404).json({error:"Stream not found"});
+    const row=r.rows[0],e=await liveLikeEntry(row);
+    let n=Math.floor(Number(req.body?.n||1));if(!Number.isFinite(n)||n<1)n=1;if(n>40)n=40;
+    const viewer=String(req.body?.sessionKey||"").slice(0,120)||clientIp(req);
+    // A viewer can send ~20 likes a second; one network address (many phones
+    // share one on mobile data) up to 600 per 2 seconds.
+    let counted=0;
+    if(row.status==="live"&&liveLikeAllowed("ip:"+clientIp(req),300)&&liveLikeAllowed("v:"+viewer,3)){counted=n;e.total+=n;e.pending+=n;}
+    res.set("Cache-Control","no-store").json({ok:true,counted,likes:e.total});
+  }catch(err){console.error("Live like failed:",err?.message||err);res.status(500).json({error:"Could not send like"});}
+});
+app.get("/api/public/stream/:token/likes",async(req,res)=>{
+  try{
+    const r=await publicStreamByToken(req.params.token);
+    if(!r.rowCount)return res.status(404).json({error:"Stream not found"});
+    const e=await liveLikeEntry(r.rows[0]);
+    res.set("Cache-Control","no-store").json({likes:e.total,live:r.rows[0].status==="live"});
+  }catch(err){res.status(500).json({error:"Could not load likes"});}
+});
+let liveLikesFlushBusy=false;
+async function flushLiveLikes(){
+  if(liveLikesFlushBusy)return;liveLikesFlushBusy=true;
+  try{
+    await ensureLiveLikesSchema();
+    const now=Date.now();
+    for(const [key,e] of liveLikes){
+      if(e.pending>0&&!e.loading){
+        const n=e.pending;e.pending=0;
+        try{
+          await pool.query(`INSERT INTO stream_session_likes(stream_id,session_key,likes) VALUES($1,$2,$3)
+            ON CONFLICT(stream_id,session_key) DO UPDATE SET likes=stream_session_likes.likes+EXCLUDED.likes,updated_at=now()`,[e.streamId,e.sessionKey,n]);
+        }catch(err){e.pending+=n;console.warn("Live likes save failed:",err?.message||err);continue;}
+      }
+      if(!e.notified&&e.total>=LIVE_TRENDING_LIKES&&e.sessionKey!=="none")await maybeSendTrendingPush(e).catch(err=>console.warn("Trending push failed:",err?.message||err));
+      if(e.pending===0&&now-e.touched>30*60*1000)liveLikes.delete(key);
+    }
+  }catch(err){console.warn("Live likes flush failed:",err?.message||err);}
+  finally{liveLikesFlushBusy=false;}
+}
+setInterval(flushLiveLikes,3000).unref?.();
+let lastTrendingPushAt=0;
+async function maybeSendTrendingPush(e){
+  if(!pushReady||!webpush)return;
+  if(Date.now()-lastTrendingPushAt<LIVE_TRENDING_PUSH_GAP_MS)return;
+  const recent=await pool.query("SELECT 1 FROM stream_session_likes WHERE notified_at>now()-interval '2 hours' LIMIT 1");
+  if(recent.rowCount){lastTrendingPushAt=Date.now();return;}
+  // Claim this broadcast (only one server instance / one time ever sends it).
+  const claim=await pool.query("UPDATE stream_session_likes SET notified_at=now() WHERE stream_id=$1 AND session_key=$2 AND notified_at IS NULL RETURNING stream_id",[e.streamId,e.sessionKey]);
+  e.notified=true;
+  if(!claim.rowCount)return;
+  lastTrendingPushAt=Date.now();
+  const live=await pool.query("SELECT status,viewer_token,title,name FROM streams WHERE id=$1 AND enabled=true AND shared=true",[e.streamId]);
+  const s=live.rows[0];if(!s||s.status!=="live")return;
+  const subs=(await pool.query("SELECT id,endpoint,p256dh,auth FROM live_push_subscriptions")).rows;
+  const fmt=n=>n>=1000?(n/1000).toFixed(n<10000?1:0).replace(/\.0$/,"")+"K":String(n);
+  const payload=JSON.stringify({
+    title:("🔥 "+String(s.title||s.name||"FBI Live")+" is trending live").slice(0,120),
+    body:"❤ "+fmt(e.total)+" likes and counting. Tap to watch now on FBI Live.",
+    url:"/watch/"+encodeURIComponent(s.viewer_token),tag:"fbi-live-trending-"+e.streamId.slice(0,12)
+  });
+  let sent=0;
+  for(let i=0;i<subs.length;i+=20){
+    await Promise.all(subs.slice(i,i+20).map(async sub=>{
+      try{await webpush.sendNotification({endpoint:sub.endpoint,keys:{p256dh:sub.p256dh,auth:sub.auth}},payload,{TTL:3600,urgency:"high"});sent++;}
+      catch(err){const c=err&&err.statusCode;if(c===404||c===410)await pool.query("DELETE FROM live_push_subscriptions WHERE id=$1",[sub.id]).catch(()=>{});}
+    }));
+  }
+  console.log("Trending notification for stream",e.streamId,"sent to",sent,"of",subs.length,"subscribers");
+}
+let trendingCache={at:0,body:null};
+app.get("/api/public/live/trending",async(req,res)=>{
+  try{
+    if(!trendingCache.body||Date.now()-trendingCache.at>15000){
+      await ensureLiveLikesSchema();
+      const q=await pool.query(`SELECT s.id,s.session_id,s.viewer_token,s.title,s.name,COALESCE(l.likes,0)::bigint AS likes,
+          (SELECT count(*)::int FROM stream_viewers v WHERE v.stream_id=s.id AND v.last_seen>=now()-interval '45 seconds') AS viewers
+        FROM streams s LEFT JOIN stream_session_likes l ON l.stream_id=s.id::text AND l.session_key=COALESCE(s.session_id::text,'none')
+        WHERE s.status='live' AND s.enabled=true AND s.shared=true AND s.viewer_token IS NOT NULL`);
+      const streams=q.rows.map(x=>{
+        const mem=liveLikes.get(String(x.id)+"|"+String(x.session_id||"none"));
+        return {token:x.viewer_token,title:x.title||x.name||"FBI Live",likes:Math.max(Number(x.likes||0),mem?mem.total:0),viewers:Number(x.viewers||0)};
+      }).filter(x=>x.likes>=LIVE_TRENDING_CARD_LIKES).sort((a,b)=>b.likes-a.likes).slice(0,5);
+      trendingCache={at:Date.now(),body:{streams}};
+    }
+    res.set("Cache-Control","no-store").json(trendingCache.body);
+  }catch(err){console.error("Trending failed:",err?.message||err);res.json({streams:[]});}
+});
+app.get("/api/public/live/push",(req,res)=>{
+  res.set("Cache-Control","no-store").json({enabled:pushReady,vapidPublicKey:pushReady?VAPID_PUBLIC_KEY:""});
+});
+app.post("/api/public/live/push/subscribe",async(req,res)=>{
+  try{
+    if(!pushReady)return res.status(503).json({error:"Notifications are not available."});
+    const s=req.body?.subscription||{},endpoint=String(s.endpoint||""),p256dh=String(s.keys?.p256dh||""),auth=String(s.keys?.auth||"");
+    if(!/^https:\/\//.test(endpoint)||endpoint.length>1000||!p256dh||!auth||p256dh.length>200||auth.length>100)return res.status(400).json({error:"Invalid subscription."});
+    if(!liveLikeAllowed("sub:"+clientIp(req),20))return res.status(429).json({error:"Please try again in a moment."});
+    await ensureLiveLikesSchema();
+    await pool.query(`INSERT INTO live_push_subscriptions(id,endpoint,p256dh,auth) VALUES($1,$2,$3,$4)
+      ON CONFLICT(endpoint) DO UPDATE SET p256dh=EXCLUDED.p256dh,auth=EXCLUDED.auth`,[uid(),endpoint,p256dh,auth]);
+    res.json({ok:true});
+  }catch(err){console.error("Live push subscribe failed:",err?.message||err);res.status(500).json({error:"Could not turn on notifications."});}
+});
+app.post("/api/public/live/push/unsubscribe",async(req,res)=>{
+  try{
+    const endpoint=String(req.body?.endpoint||"");
+    if(endpoint){await ensureLiveLikesSchema();await pool.query("DELETE FROM live_push_subscriptions WHERE endpoint=$1",[endpoint]);}
+    res.json({ok:true});
+  }catch(err){res.status(500).json({error:"Could not turn off notifications."});}
+});
+app.get("/live-push-sw.js",(req,res)=>{
+  res.type("application/javascript").set("Cache-Control","no-cache, no-store, must-revalidate").sendFile(path.join(ROOT,"live-push-sw.js"));
+});
+app.get("/live-trending.js",(req,res)=>{
+  res.type("application/javascript").set("Cache-Control","public, max-age=300").sendFile(path.join(ROOT,"live-trending.js"));
+});
+
 LV.registerViewerSave(app,{pool,publicStreamByToken,cookies});
 
 app.get("/watch/:token",async(req,res)=>{
@@ -4839,6 +5008,20 @@ body{margin:0;background:#09090a;color:#f6f6f7;font-family:Inter,system-ui,sans-
 .past-tag{font-size:11px;color:#e8c448;font-weight:700;white-space:nowrap}
 @media(max-width:760px){.past-broadcasts{margin:10px 0 0;padding:12px}.past-text b{font-size:13px}.past-thumb{flex-basis:104px;height:58px}.past-tag{display:none}.past-item.current .past-text b::after{content:" • Now playing";color:#e8c448;font-weight:700;font-size:11px}}
 ${LV.WATCH_CSS}
+/* Tap to like */
+.player{position:relative}
+.like-layer{position:absolute;left:0;right:0;top:0;bottom:56px;z-index:3;touch-action:manipulation;-webkit-tap-highlight-color:transparent;cursor:pointer;user-select:none;-webkit-user-select:none}
+.tap-heart{position:absolute;z-index:6;pointer-events:none;font-size:34px;line-height:1;transform:translate(-50%,-50%);filter:drop-shadow(0 4px 10px rgba(0,0,0,.45));animation:tapHeartUp 1.6s ease-out forwards}
+@keyframes tapHeartUp{0%{opacity:0;transform:translate(-50%,-50%) scale(.4)}15%{opacity:1;transform:translate(-50%,-62%) scale(1.25) rotate(var(--rot))}100%{opacity:0;transform:translate(calc(-50% + var(--dx)),calc(-50% - 190px)) scale(.9) rotate(var(--rot))}}
+.like-stream{position:absolute;right:18px;bottom:70px;width:40px;height:62%;z-index:5;pointer-events:none}
+.stream-heart{position:absolute;bottom:0;left:50%;font-size:26px;line-height:1;filter:drop-shadow(0 4px 9px rgba(0,0,0,.4));animation:streamHeartUp 2.4s ease-out forwards}
+@keyframes streamHeartUp{0%{opacity:0;transform:translate(-50%,0) scale(.5)}12%{opacity:1;transform:translate(-50%,-12px) scale(1.1)}100%{opacity:0;transform:translate(calc(-50% + var(--dx)),-230px) scale(.85)}}
+.like-count-badge{position:absolute;top:10px;right:10px;z-index:5;padding:5px 10px;border-radius:999px;background:rgba(0,0,0,.52);border:1px solid rgba(255,255,255,.14);backdrop-filter:blur(10px);color:#fff;font-size:12px;pointer-events:none}
+.like-count-badge b{font-weight:800}
+.like-head{margin:2px 0 0;color:#f3a1b4;font-size:13px;min-height:1em}
+.notify-btn{display:inline-block;margin-top:10px;padding:8px 13px;border-radius:999px;border:1px solid #3a3a40;background:#141417;color:#eee;font-size:12px;cursor:pointer}
+.notify-btn.on{border-color:#e8c448;color:#e8c448}
+@media(max-width:600px),(max-width:900px) and (orientation:landscape) and (pointer:coarse){.like-count-badge{top:42px;font-size:10px;padding:4px 8px}.like-layer{bottom:48px}}
 /* Comments stay in the comment box only - never on top of the video. */
 .mobile-floating-comments,.mobile-floating-comment{display:none!important}
 @media(max-width:600px),(max-width:900px) and (orientation:landscape) and (pointer:coarse){
@@ -4856,7 +5039,7 @@ ${LV.WATCH_CSS}
   .comment-form{position:static!important;left:auto!important;right:auto!important;bottom:auto!important;z-index:auto!important;border:0!important;border-top:1px solid #29292e!important;border-radius:0!important;box-shadow:none!important;backdrop-filter:none!important;background:#101012!important}
   .foot{padding-bottom:calc(16px + env(safe-area-inset-bottom))!important}
 }
-</style></head><body>${LV.WATCH_TOPBAR}<div class="wrap"><div class="head"><div class="brand">FILM BEYOND IMAGINATION • FBI Live</div><div style="margin-top:8px"><span class="badge" id="status">Checking live status…</span></div><h1>${title}</h1><p id="viewers">FBI Live Stream</p>${LV.WATCH_ACTIONS}</div><div class="layout"><section><div class="card player"><video id="video" controls playsinline autoplay muted></video><div id="offline" class="offline" style="display:none"></div><div class="mobile-live-ui"><span class="mobile-live-status" id="mobileLiveStatus">CONNECTING…</span><span class="mobile-viewer-badge"><b id="mobileViewerCount">0</b> watching</span><div id="mobileReactionFloaters" class="mobile-reaction-floaters"></div><div class="mobile-reaction-rail"><button type="button" class="mobile-reaction-btn" data-mobile-reaction="👏" aria-label="Clap">👏</button><button type="button" class="mobile-reaction-btn" data-mobile-reaction="❤️" aria-label="Love">❤️</button><button type="button" class="mobile-reaction-btn heart" data-mobile-reaction="❤️" aria-label="Send heart">♥</button></div></div><div class="playerbar"><span class="nowq" id="streamState">Connecting…</span></div></div><div class="card past-broadcasts" id="pastBroadcasts" hidden><div class="past-head"><h2>Past broadcasts</h2><span class="badge" id="pastCount">0</span></div><div class="past-list" id="pastList"></div></div></section><aside class="card comments"><div class="comments-head"><h2>Live Comments</h2><span class="badge" id="commentCount">0</span></div><div id="commentList" class="comment-list"><div style="color:#777;font-size:9px;padding:10px 0">No comments yet.</div></div><form id="commentForm" class="comment-form"><input id="commentName" maxlength="60" placeholder="Your name"><textarea id="commentText" maxlength="500" placeholder="Write a comment…"></textarea><div class="comment-tools"><div class="emoji-popover" id="emojiPopover"><button type="button" class="emoji-open" id="emojiOpen" title="Add emoji">😊</button><emoji-picker id="emojiPicker" locale="en"></emoji-picker></div><button type="submit">Post Comment</button></div><div class="statusline" id="commentStatus"></div></form></aside></div><div class="foot">FBI Live • Live broadcast and viewer comments • viewer-badge-sync-1</div></div><script>
+</style></head><body>${LV.WATCH_TOPBAR}<div class="wrap"><div class="head"><div class="brand">FILM BEYOND IMAGINATION • FBI Live</div><div style="margin-top:8px"><span class="badge" id="status">Checking live status…</span></div><h1>${title}</h1><p id="viewers">FBI Live Stream</p><p id="likeHead" class="like-head"></p>${LV.WATCH_ACTIONS}<button type="button" id="notifyBtn" class="notify-btn" hidden>🔔 Notify me when FBI Live is trending</button></div><div class="layout"><section><div class="card player"><video id="video" controls playsinline autoplay muted></video><div class="like-layer" id="likeLayer" title="Tap to send likes"></div><div class="like-stream" id="likeStream"></div><span class="like-count-badge" id="likeBadge" hidden>❤ <b id="likeCount">0</b></span><div id="offline" class="offline" style="display:none"></div><div class="mobile-live-ui"><span class="mobile-live-status" id="mobileLiveStatus">CONNECTING…</span><span class="mobile-viewer-badge"><b id="mobileViewerCount">0</b> watching</span><div id="mobileReactionFloaters" class="mobile-reaction-floaters"></div><div class="mobile-reaction-rail"><button type="button" class="mobile-reaction-btn" data-mobile-reaction="👏" aria-label="Clap">👏</button><button type="button" class="mobile-reaction-btn" data-mobile-reaction="❤️" aria-label="Love">❤️</button><button type="button" class="mobile-reaction-btn heart" data-mobile-reaction="❤️" aria-label="Send heart">♥</button></div></div><div class="playerbar"><span class="nowq" id="streamState">Connecting…</span></div></div><div class="card past-broadcasts" id="pastBroadcasts" hidden><div class="past-head"><h2>Past broadcasts</h2><span class="badge" id="pastCount">0</span></div><div class="past-list" id="pastList"></div></div></section><aside class="card comments"><div class="comments-head"><h2>Live Comments</h2><span class="badge" id="commentCount">0</span></div><div id="commentList" class="comment-list"><div style="color:#777;font-size:9px;padding:10px 0">No comments yet.</div></div><form id="commentForm" class="comment-form"><input id="commentName" maxlength="60" placeholder="Your name"><textarea id="commentText" maxlength="500" placeholder="Write a comment…"></textarea><div class="comment-tools"><div class="emoji-popover" id="emojiPopover"><button type="button" class="emoji-open" id="emojiOpen" title="Add emoji">😊</button><emoji-picker id="emojiPicker" locale="en"></emoji-picker></div><button type="submit">Post Comment</button></div><div class="statusline" id="commentStatus"></div></form></aside></div><div class="foot">FBI Live • Live broadcast and viewer comments • viewer-badge-sync-1</div></div><script>
 const token=${tokenJs},hlsUrl=${JSON.stringify(hls)};const video=document.getElementById("video"),emojiOpen=document.getElementById("emojiOpen"),emojiPopover=document.getElementById("emojiPopover"),emojiPicker=document.getElementById("emojiPicker"),offline=document.getElementById("offline"),statusEl=document.getElementById("status"),viewers=document.getElementById("viewers"),streamState=document.getElementById("streamState"),commentList=document.getElementById("commentList"),commentCount=document.getElementById("commentCount"),commentForm=document.getElementById("commentForm"),commentName=document.getElementById("commentName"),commentText=document.getElementById("commentText"),commentStatus=document.getElementById("commentStatus");const sessionKey=crypto.randomUUID();let player=null,live=false,replayMode=false,replayPending=false,replayTimer=0;const mobileFloatingComments=document.getElementById("mobileFloatingComments"),mobileReactionFloaters=document.getElementById("mobileReactionFloaters"),mobileViewerCount=document.getElementById("mobileViewerCount"),mobileLiveStatus=document.getElementById("mobileLiveStatus");let mobileReactionIndex=0;const mobileLiveUi=document.querySelector(".mobile-live-ui");let mobileReactionHideTimer=0;function revealMobileReactions(){if(!mobileLiveUi)return;mobileLiveUi.classList.add("show-reactions");clearTimeout(mobileReactionHideTimer);mobileReactionHideTimer=setTimeout(function(){mobileLiveUi.classList.remove("show-reactions")},3200)}video.addEventListener("pointerup",revealMobileReactions);
 video.addEventListener("loadedmetadata",function(){if(replayMode)streamState.textContent="Replay ready"});
 video.addEventListener("error",function(){if(!replayMode)return;const err=video.error;streamState.textContent=err?"Replay playback error ("+String(err.code)+")":"Replay playback error"});
@@ -5003,7 +5186,87 @@ async function loadPastBroadcasts(){
   }catch(e){console.warn("Past broadcasts unavailable:",e&&e.message)}
 }
 updateMobileViewerUi();refresh();loadComments();loadPastBroadcasts();setInterval(loadComments,5000);setInterval(refresh,15000);setInterval(loadPastBroadcasts,60000);
-</script><script>${LV.SAVE_JS}</script></body></html>`);
+</script><script>${LV.SAVE_JS}</script><script>
+/* Tap to like: hearts bubble up where you tap; everyone sees the hearts and the live like count. */
+(function(){
+  window.FBI_WATCH_TOKEN=token;
+  var player=document.querySelector(".player"),layer=document.getElementById("likeLayer"),stream=document.getElementById("likeStream"),badge=document.getElementById("likeBadge"),countEl=document.getElementById("likeCount"),headLikes=document.getElementById("likeHead");
+  var HEARTS=["❤️","❤️","❤️","💖","💕","😍","🥰","💗"];
+  var serverTotal=0,unsent=0,inflight=0,lastSeen=-1,countedSinceSeen=0,sendTimer=0;
+  function fmt(n){n=Number(n)||0;return n>=1e6?(n/1e6).toFixed(n<1e7?1:0).replace(/\\.0$/,"")+"M":n>=1e3?(n/1e3).toFixed(n<1e4?1:0).replace(/\\.0$/,"")+"K":String(n)}
+  function render(){var n=serverTotal+unsent+inflight;countEl.textContent=fmt(n);badge.hidden=!((live&&!replayMode)||n>0);if(headLikes)headLikes.textContent=n?"❤ "+fmt(n)+" likes":"";}
+  function heartAt(x,y,big){
+    if(player.querySelectorAll(".tap-heart").length>45)return;
+    var el=document.createElement("span");el.className="tap-heart";el.textContent=HEARTS[Math.floor(Math.random()*HEARTS.length)];
+    el.style.left=x+"px";el.style.top=y+"px";el.style.setProperty("--dx",(Math.random()*70-35).toFixed(0)+"px");el.style.setProperty("--rot",(Math.random()*40-20).toFixed(0)+"deg");
+    if(big)el.style.fontSize="42px";
+    player.appendChild(el);setTimeout(function(){el.remove()},1700);
+  }
+  function streamHeart(){
+    if(stream.childElementCount>30)return;
+    var el=document.createElement("span");el.className="stream-heart";el.textContent=HEARTS[Math.floor(Math.random()*HEARTS.length)];
+    el.style.setProperty("--dx",(Math.random()*36-18).toFixed(0)+"px");el.style.animationDuration=(2+Math.random()*.8).toFixed(2)+"s";
+    stream.appendChild(el);setTimeout(function(){el.remove()},3000);
+  }
+  function send(){
+    sendTimer=0;if(!unsent)return;
+    var n=Math.min(unsent,40);unsent-=n;inflight+=n;
+    fetch("/api/public/stream/"+encodeURIComponent(token)+"/like",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({n:n,sessionKey:sessionKey})})
+      .then(function(r){return r.json()}).then(function(d){inflight-=n;countedSinceSeen+=Number(d.counted||0);if(d.likes!=null)serverTotal=Math.max(serverTotal,Number(d.likes));render()})
+      .catch(function(){inflight-=n;render()});
+    if(unsent&&!sendTimer)sendTimer=setTimeout(send,1200);
+  }
+  function like(n){
+    if(!live||replayMode){render();return}
+    unsent+=n;render();if(!sendTimer)sendTimer=setTimeout(send,1200);
+  }
+  window.fbiLike=like;
+  layer.addEventListener("pointerdown",function(e){
+    var r=player.getBoundingClientRect();heartAt(e.clientX-r.left,e.clientY-r.top,false);
+    for(var i=0;i<2;i++)setTimeout(streamHeart,i*120);
+    if(video.muted){try{video.muted=false}catch(_){}}
+    if(video.paused&&live){video.play().catch(function(){})}
+    if(typeof revealMobileReactions==="function")revealMobileReactions();
+    like(1);
+  });
+  layer.addEventListener("dblclick",function(e){e.preventDefault()});
+  document.querySelectorAll("[data-mobile-reaction]").forEach(function(btn){btn.addEventListener("click",function(){like(1)})});
+  // Everyone else's likes: poll the shared count and float that many hearts.
+  function poll(){
+    fetch("/api/public/stream/"+encodeURIComponent(token)+"/likes",{cache:"no-store"}).then(function(r){return r.ok?r.json():null}).then(function(d){
+      if(!d)return;var t=Number(d.likes||0);
+      if(lastSeen>=0){var others=t-lastSeen-countedSinceSeen;var k=Math.min(Math.max(others,0),18);for(var i=0;i<k;i++)setTimeout(streamHeart,Math.random()*2800);}
+      lastSeen=t;countedSinceSeen=0;serverTotal=Math.max(t,serverTotal);render();
+    }).catch(function(){});
+  }
+  poll();setInterval(poll,3000);
+  // "Notify me when FBI Live is trending"
+  var nb=document.getElementById("notifyBtn");
+  function b64(s){var p="=".repeat((4-s.length%4)%4),b=(s+p).replace(/-/g,"+").replace(/_/g,"/"),raw=atob(b),a=new Uint8Array(raw.length);for(var i=0;i<raw.length;i++)a[i]=raw.charCodeAt(i);return a}
+  function setNb(on){nb.textContent=on?"🔔 Trending alerts on":"🔔 Notify me when FBI Live is trending";nb.classList.toggle("on",!!on)}
+  if(nb&&"serviceWorker" in navigator&&"PushManager" in window&&"Notification" in window){
+    fetch("/api/public/live/push",{cache:"no-store"}).then(function(r){return r.json()}).then(function(cfg){
+      if(!cfg.enabled||!cfg.vapidPublicKey)return;
+      nb.hidden=false;
+      navigator.serviceWorker.getRegistration("/watch/").then(function(reg){return reg&&reg.pushManager.getSubscription()}).then(function(sub){setNb(!!sub)}).catch(function(){});
+      nb.addEventListener("click",async function(){
+        try{
+          var reg=await navigator.serviceWorker.register("/live-push-sw.js",{scope:"/watch/"});await navigator.serviceWorker.ready;
+          var sub=await reg.pushManager.getSubscription();
+          if(sub){await fetch("/api/public/live/push/unsubscribe",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({endpoint:sub.endpoint})});await sub.unsubscribe();setNb(false);return}
+          if(await Notification.requestPermission()!=="granted"){nb.textContent="🔕 Notifications are blocked in your browser settings";return}
+          sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:b64(cfg.vapidPublicKey)});
+          var r=await fetch("/api/public/live/push/subscribe",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({subscription:sub.toJSON()})});
+          if(!r.ok)throw new Error("subscribe");setNb(true);
+        }catch(err){nb.textContent="Could not turn on alerts. Try again.";}
+      });
+    }).catch(function(){});
+  }
+  render();
+})();
+</script>
+<script src="/live-trending.js" defer></script>
+</body></html>`);
   }catch(e){res.status(500).send("Could not load stream.");}
 });
 
