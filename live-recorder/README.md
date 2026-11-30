@@ -11,4 +11,10 @@ The recorder only redeploys when a file in this folder changes (Railway watch
 pattern `/live-recorder/**`). To ship recorder changes made in `server.js`,
 make sure nobody is live, then bump the version below and push.
 
-recorder-version: 2
+Start command: `railway.json` starts the root services with `node server.js`,
+not `npm start`. Under `npm start` the container's stop signal reached npm but
+never Node, so the recorder could not save the piece in progress on a deploy
+or restart. `RAILWAY_DEPLOYMENT_DRAINING_SECONDS=60` on this service gives it
+time to finish saving.
+
+recorder-version: 3
