@@ -4842,6 +4842,12 @@ ${LV.WATCH_CSS}
 /* Comments stay in the comment box only - never on top of the video. */
 .mobile-floating-comments,.mobile-floating-comment{display:none!important}
 @media(max-width:600px),(max-width:900px) and (orientation:landscape) and (pointer:coarse){
+  /* Phones: video, then comments, then past broadcasts. */
+  .layout{display:flex!important;flex-direction:column;gap:0}
+  .layout>section{display:contents}
+  .layout .player{order:1}
+  .layout .comments{order:2}
+  .layout .past-broadcasts{order:3;margin-top:12px}
   .comments{display:flex!important;flex-direction:column;height:min(460px,62vh)!important;min-height:300px!important;overflow:hidden!important;margin-top:12px;background:#101012!important;border:1px solid #29292e!important;border-radius:16px;box-shadow:none}
   .comments-head{display:flex!important;padding:10px 12px}
   .comments-head h2{font-size:14px;margin:0}
