@@ -3942,11 +3942,36 @@ function publicHlsSessionSet(token,session,upstreamPath){
   if(!token||!session||!upstreamPath)return;
   publicHlsSessionByToken.set(publicHlsSessionKey(token,upstreamPath),{session:String(session),upstreamPath:String(upstreamPath),expiresAt:Date.now()+25*60*1000});
 }
-async function fetchPublicHlsBody(url,headers){
+async function fetchPublicHlsBodyDirect(url,headers){
   const response=await fetch(url,{redirect:"follow",cache:"no-store",headers:headers||{}});
   const type=response.headers.get("content-type")||"application/octet-stream";
   const body=Buffer.from(await response.arrayBuffer());
   return {response,type,body};
+}
+// Live playlists change every segment (2 s). Every viewer polls them, so
+// fetching MediaMTX once per viewer per poll overloaded it with a few hundred
+// viewers. Share each playlist answer for 1 s (and share in-flight fetches).
+const publicHlsPlaylistCache=new Map();
+const PUBLIC_HLS_PLAYLIST_MS=1000;
+function sharedHlsResponse(r){
+  const hdrs=new Map();r.response.headers.forEach((v,k)=>hdrs.set(k.toLowerCase(),v));
+  const setCookies=typeof r.response.headers.getSetCookie==="function"?r.response.headers.getSetCookie():[];
+  return {type:r.type,body:r.body,response:{ok:r.response.ok,status:r.response.status,headers:{get:k=>hdrs.get(String(k).toLowerCase())??null,getSetCookie:()=>setCookies.slice()}}};
+}
+async function fetchPublicHlsBody(url,headers){
+  const u=String(url);
+  if(!/\.m3u8(?:$|\?)/i.test(u.split("#")[0]))return fetchPublicHlsBodyDirect(url,headers);
+  const key=u+"|"+String((headers||{}).cookie||"");const now=Date.now();
+  const hit=publicHlsPlaylistCache.get(key);
+  if(hit&&(hit.pending||now-hit.at<PUBLIC_HLS_PLAYLIST_MS))return hit.pending?await hit.pending:hit.value;
+  const pending=fetchPublicHlsBodyDirect(url,headers).then(sharedHlsResponse);
+  const entry={at:now,pending};publicHlsPlaylistCache.set(key,entry);
+  try{
+    const value=await pending;entry.value=value;entry.at=Date.now();entry.pending=null;
+    if(!value.response.ok)publicHlsPlaylistCache.delete(key);
+    if(publicHlsPlaylistCache.size>1000)for(const [k,v] of publicHlsPlaylistCache)if(!v.pending&&Date.now()-v.at>10000)publicHlsPlaylistCache.delete(k);
+    return value;
+  }catch(e){publicHlsPlaylistCache.delete(key);throw e;}
 }
 // ---- Download protection ----------------------------------------------------
 // Public video is for watching on FBI pages only. Browsers label every request
@@ -3982,7 +4007,7 @@ function isViewerPlayback(req,dests){
 // URL stops working after a few hours.
 const VIEWER_TICKET_MS=24*3600*1000;   // long enough for an all-day broadcast
 function viewerTicketSig(token,exp){return crypto.createHmac("sha256",SESSION_SECRET).update("vt|"+token+"|"+exp).digest("base64url").slice(0,22)}
-function viewerTicket(token){const exp=(Date.now()+VIEWER_TICKET_MS).toString(36);return exp+"."+viewerTicketSig(token,exp)}
+function viewerTicket(token){const HOUR=3600*1000,exp=(Math.ceil((Date.now()+VIEWER_TICKET_MS)/HOUR)*HOUR).toString(36);return exp+"."+viewerTicketSig(token,exp)}
 function viewerTicketOk(token,vt){
   const [exp,sig]=String(vt||"").split(".");
   if(!exp||!sig||!(parseInt(exp,36)>Date.now()))return false;
@@ -4600,12 +4625,28 @@ app.post("/api/ndi/gateway/:pairToken/heartbeat",async(req,res)=>{
   }catch(e){res.status(500).json({error:"NDI heartbeat failed"});}
 });
 
-function publicStreamByToken(token){
-  return pool.query("SELECT * FROM streams WHERE viewer_token=$1 AND enabled=true AND shared=true",[token]);
+// Viewer pages ask for the same stream row many times a second (every
+// playlist, segment, comment and status poll). Share one lookup per token for
+// a few seconds so 500 viewers cost the database about what one viewer does.
+const publicStreamLookupCache=new Map();
+const PUBLIC_STREAM_LOOKUP_MS=3000;
+async function publicStreamByToken(token){
+  const key=String(token||"");const now=Date.now();
+  let hit=publicStreamLookupCache.get(key);
+  if(!hit||(!hit.pending&&now-hit.at>PUBLIC_STREAM_LOOKUP_MS)){
+    const pending=pool.query("SELECT * FROM streams WHERE viewer_token=$1 AND enabled=true AND shared=true",[key]);
+    hit={at:now,pending};publicStreamLookupCache.set(key,hit);
+    try{const r=await pending;hit.rows=r.rows;hit.at=Date.now();}
+    catch(e){publicStreamLookupCache.delete(key);throw e;}
+    finally{hit.pending=null;}
+    if(publicStreamLookupCache.size>2000)for(const [k,v] of publicStreamLookupCache)if(!v.pending&&Date.now()-v.at>60000)publicStreamLookupCache.delete(k);
+  }else if(hit.pending){await hit.pending.catch(()=>{});}
+  const rows=(hit.rows||[]).map(r=>({...r}));
+  return {rowCount:rows.length,rows};
 }
 app.post("/api/public/stream/:token/heartbeat",async(req,res)=>{
   try{
-    const r=await pool.query("SELECT id FROM streams WHERE viewer_token=$1 AND enabled=true AND shared=true",[req.params.token]);
+    const r=await publicStreamByToken(req.params.token);
     if(!r.rowCount)return res.status(404).json({error:"Stream not found"});
     const sessionKey=String(req.body.sessionKey||"").slice(0,120);
     if(!sessionKey)return res.status(400).json({error:"Session key required"});
@@ -4619,9 +4660,21 @@ app.post("/api/public/stream/:token/heartbeat",async(req,res)=>{
   }catch(e){res.status(500).json({error:"Heartbeat failed"});}
 });
 
-app.get("/api/public/stream/:token/status",async(req,res)=>{
+const publicStatusCache=new Map();
+app.get("/api/public/stream/:token/status",async(req,res,next)=>{
+  // Every viewer polls this; build the answer once per stream every 3 s.
+  const key=String(req.params.token||"");const hit=publicStatusCache.get(key);
+  if(hit&&(hit.pending||Date.now()-hit.at<3000)){
+    try{const v=hit.pending?await hit.pending:hit.value;if(v)return res.status(v.status).set("Cache-Control","no-store").json(v.body);}catch{}
+  }
+  let resolve;const entry={at:Date.now(),pending:new Promise(r=>resolve=r)};publicStatusCache.set(key,entry);
+  const json=res.json.bind(res);
+  res.json=function(body){const v={status:res.statusCode||200,body};entry.value=v.status===200?v:null;entry.at=Date.now();entry.pending=null;if(v.status!==200)publicStatusCache.delete(key);resolve(entry.value);return json(body);};
+  return publicStatusHandler(req,res).finally(()=>{if(entry.pending){entry.pending=null;publicStatusCache.delete(key);resolve(null);}});
+});
+async function publicStatusHandler(req,res){
   try{
-    const r=await pool.query("SELECT * FROM streams WHERE viewer_token=$1 AND enabled=true AND shared=true",[req.params.token]);
+    const r=await publicStreamByToken(req.params.token);
     if(!r.rowCount)return res.status(404).json({error:"This stream link is invalid, disabled, or expired."});
     const s=await refreshStreamStatus(r.rows[0]);
     const v=await pool.query("SELECT count(*)::int AS current FROM stream_viewers WHERE stream_id=$1 AND last_seen>=now()-interval '45 seconds'",[s.id]);
@@ -4637,9 +4690,16 @@ app.get("/api/public/stream/:token/status",async(req,res)=>{
       youtube:yt?yt.channel:null,youtube_video:yt?yt.videoId:null,
       title:s.title,name:s.name,current_viewers:v.rows[0].current});
   }catch(e){res.status(500).json({error:"Could not load stream status"});}
-});
+}
 
+const publicCommentsCache=new Map();
+function clearPublicCommentsCache(token){const p=String(token||"")+"|";for(const k of publicCommentsCache.keys())if(k.startsWith(p))publicCommentsCache.delete(k);}
 app.get("/api/public/stream/:token/comments",async(req,res)=>{
+  const ckey=String(req.params.token||"")+"|"+String(req.query.recording||"")+"|"+String(req.query.limit||"");
+  const chit=publicCommentsCache.get(ckey);
+  if(chit&&Date.now()-chit.at<2000)return res.set("Cache-Control","no-store").json(chit.body);
+  const cjson=res.json.bind(res);
+  res.json=function(body){if((res.statusCode||200)===200&&body&&body.comments){publicCommentsCache.set(ckey,{at:Date.now(),body});if(publicCommentsCache.size>500)for(const [k,v] of publicCommentsCache)if(Date.now()-v.at>30000)publicCommentsCache.delete(k);}return cjson(body);};
   try{
     const r=await publicStreamByToken(req.params.token);
     if(!r.rowCount)return res.status(404).json({error:"Stream not found"});
@@ -4664,6 +4724,7 @@ app.post("/api/public/stream/:token/comments",async(req,res)=>{
     streamCommentRate.set(ip,now);
     const ctx=await commentContext(r.rows[0],req.body.recording);
     const q=await pool.query("INSERT INTO stream_comments(id,stream_id,display_name,comment,session_id) VALUES($1,$2,$3,$4,$5) RETURNING id,display_name,comment,created_at",[uid(),r.rows[0].id,name,comment,ctx.session_id||null]);
+    clearPublicCommentsCache(req.params.token);
     res.status(201).json({comment:q.rows[0]});
   }catch(e){console.error("Comment create failed:",e);res.status(500).json({error:"Could not post comment"});}
 });
@@ -4687,7 +4748,7 @@ app.get("/watch/:token",async(req,res)=>{
     if(!r.rowCount)return res.status(404).send("Stream link is invalid or disabled.");
     const s=r.rows[0],viewerBase=String(process.env.PUBLIC_HLS_BASE_URL||"").replace(/\/+$/,"")||req.protocol+"://"+req.get("host"),hls=viewerBase+"/api/public/stream/"+encodeURIComponent(req.params.token)+"/hls/index.m3u8";
     const title=escHtml(s.title||s.name),tokenJs=JSON.stringify(req.params.token);
-    res.type("html").send(`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title} • FBI Live</title><script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script><script type="module" src="https://cdn.jsdelivr.net/npm/emoji-picker-element@1.29.1/index.js"></script><style>
+    res.type("html").send(`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title} • FBI Live</title><script src="https://cdn.jsdelivr.net/npm/hls.js@1.7.4"></script><script type="module" src="https://cdn.jsdelivr.net/npm/emoji-picker-element@1.29.1/index.js"></script><style>
 body{margin:0;background:#09090a;color:#f6f6f7;font-family:Inter,system-ui,sans-serif;min-height:100vh}.wrap{max-width:1380px;margin:auto;padding:18px}.head{padding:14px 5px 18px}.brand{font-size:9px;letter-spacing:.12em;color:#8f8f98;text-transform:uppercase}.head h1{font-size:26px;margin:7px 0 4px}.head p{color:#9b9ba4;margin:0;font-size:11px}.badge{display:inline-block;padding:5px 9px;border-radius:999px;border:1px solid #29292e;font-size:9px}.live{color:#4ade80;border-color:rgba(74,222,128,.3);background:rgba(74,222,128,.05)}.error{color:#fb7185}.layout{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:14px;align-items:start}.card{background:#101012;border:1px solid #29292e;border-radius:18px;box-shadow:0 20px 70px rgba(0,0,0,.25)}.player{overflow:hidden;position:relative}.player video{display:block;width:100%;aspect-ratio:16/9;background:#000}.playerbar{display:flex;align-items:center;justify-content:flex-end;gap:10px;padding:10px 12px;border-top:1px solid #29292e;background:#111114}.nowq{font-size:9px;color:#aaaab2}.comments{display:flex;flex-direction:column;height:min(620px,calc(100vh - 170px));min-height:420px;overflow:hidden}.comments-head{padding:14px;border-bottom:1px solid #29292e;display:flex;align-items:center;justify-content:space-between}.comments-head h2{margin:0;font-size:13px}.comment-list{padding:10px 12px;overflow-y:auto;overflow-x:hidden;flex:1;min-height:0;-webkit-overflow-scrolling:touch;overscroll-behavior:contain}.comment{padding:9px 0;border-bottom:1px solid #222226}.comment:last-child{border-bottom:0}.comment b{display:block;font-size:9px}.comment span{display:block;color:#9b9ba4;font-size:10px;line-height:1.45;margin-top:3px;word-break:break-word}.comment time{display:block;color:#66666e;font-size:7px;margin-top:4px}.comment-form{padding:12px;border-top:1px solid #29292e;display:grid;gap:7px;flex:none;background:#101012}.comment-form input,.comment-form textarea{width:100%;box-sizing:border-box;background:#0b0b0d;color:#f5f5f6;border:1px solid #303036;border-radius:9px;padding:9px;font:inherit;font-size:9px}.comment-form textarea{min-height:66px;resize:vertical}.comment-form button{border:0;border-radius:9px;padding:10px;background:#e8c448;color:#171719;font-weight:800}.comment-tools{display:flex;gap:7px;align-items:center}.comment-tools .emoji-open{width:40px;flex:0 0 40px;padding:8px;background:#19191c;color:#f1c84a;border:1px solid #35353b;border-radius:9px}.emoji-popover{position:static}.emoji-popover emoji-picker{position:fixed;left:50%;right:auto;bottom:78px;transform:translateX(-50%);width:min(92vw,340px);height:min(52vh,380px);display:none;z-index:9999;--background:#111114;--border-color:#34343a;--input-border-color:#34343a;--button-hover-background:#25252a;border:1px solid #34343a;border-radius:14px;box-shadow:0 20px 60px rgba(0,0,0,.55)}.emoji-popover.open emoji-picker{display:block}.statusline{font-size:9px;color:#8f8f98;margin-top:7px;min-height:13px}.foot{text-align:center;color:#66666e;font-size:9px;padding:18px}.offline{display:grid;place-items:center;min-height:360px;color:#9b9ba4;text-align:center;padding:20px}
 @media(max-width:950px){.layout{grid-template-columns:1fr}.comments{height:min(560px,62vh);min-height:420px}}@media(max-width:480px){.wrap{padding:10px}.head h1{font-size:21px}.comments{height:520px;min-height:0}.comment-form textarea{min-height:58px}.emoji-popover emoji-picker{bottom:72px;width:min(94vw,340px);height:min(56vh,360px)}}
 /* Mobile viewer interface only. Playback/HLS/replay engine remains unchanged. */
@@ -4777,7 +4838,18 @@ body{margin:0;background:#09090a;color:#f6f6f7;font-family:Inter,system-ui,sans-
 .past-text span{display:block;color:#9a9aa3;font-size:12px;margin-top:2px}
 .past-tag{font-size:11px;color:#e8c448;font-weight:700;white-space:nowrap}
 @media(max-width:760px){.past-broadcasts{margin:10px 0 0;padding:12px}.past-text b{font-size:13px}.past-thumb{flex-basis:104px;height:58px}.past-tag{display:none}.past-item.current .past-text b::after{content:" • Now playing";color:#e8c448;font-weight:700;font-size:11px}}
-${LV.WATCH_CSS}</style></head><body>${LV.WATCH_TOPBAR}<div class="wrap"><div class="head"><div class="brand">FILM BEYOND IMAGINATION • FBI Live</div><div style="margin-top:8px"><span class="badge" id="status">Checking live status…</span></div><h1>${title}</h1><p id="viewers">FBI Live Stream</p>${LV.WATCH_ACTIONS}</div><div class="layout"><section><div class="card player"><video id="video" controls playsinline autoplay muted></video><div id="offline" class="offline" style="display:none"></div><div class="mobile-live-ui"><span class="mobile-live-status" id="mobileLiveStatus">CONNECTING…</span><span class="mobile-viewer-badge"><b id="mobileViewerCount">0</b> watching</span><div id="mobileFloatingComments" class="mobile-floating-comments"></div><div id="mobileReactionFloaters" class="mobile-reaction-floaters"></div><div class="mobile-reaction-rail"><button type="button" class="mobile-reaction-btn" data-mobile-reaction="👏" aria-label="Clap">👏</button><button type="button" class="mobile-reaction-btn" data-mobile-reaction="❤️" aria-label="Love">❤️</button><button type="button" class="mobile-reaction-btn heart" data-mobile-reaction="❤️" aria-label="Send heart">♥</button></div></div><div class="playerbar"><span class="nowq" id="streamState">Connecting…</span></div></div><div class="card past-broadcasts" id="pastBroadcasts" hidden><div class="past-head"><h2>Past broadcasts</h2><span class="badge" id="pastCount">0</span></div><div class="past-list" id="pastList"></div></div></section><aside class="card comments"><div class="comments-head"><h2>Live Comments</h2><span class="badge" id="commentCount">0</span></div><div id="commentList" class="comment-list"><div style="color:#777;font-size:9px;padding:10px 0">No comments yet.</div></div><form id="commentForm" class="comment-form"><input id="commentName" maxlength="60" placeholder="Your name"><textarea id="commentText" maxlength="500" placeholder="Write a comment…"></textarea><div class="comment-tools"><div class="emoji-popover" id="emojiPopover"><button type="button" class="emoji-open" id="emojiOpen" title="Add emoji">😊</button><emoji-picker id="emojiPicker" locale="en"></emoji-picker></div><button type="submit">Post Comment</button></div><div class="statusline" id="commentStatus"></div></form></aside></div><div class="foot">FBI Live • Live broadcast and viewer comments • viewer-badge-sync-1</div></div><script>
+${LV.WATCH_CSS}
+/* Comments stay in the comment box only - never on top of the video. */
+.mobile-floating-comments,.mobile-floating-comment{display:none!important}
+@media(max-width:600px),(max-width:900px) and (orientation:landscape) and (pointer:coarse){
+  .comments{display:flex!important;flex-direction:column;height:min(460px,62vh)!important;min-height:300px!important;overflow:hidden!important;margin-top:12px;background:#101012!important;border:1px solid #29292e!important;border-radius:16px;box-shadow:none}
+  .comments-head{display:flex!important;padding:10px 12px}
+  .comments-head h2{font-size:14px;margin:0}
+  .comment-list{display:block!important;flex:1;min-height:0;overflow-y:auto}
+  .comment-form{position:static!important;left:auto!important;right:auto!important;bottom:auto!important;z-index:auto!important;border:0!important;border-top:1px solid #29292e!important;border-radius:0!important;box-shadow:none!important;backdrop-filter:none!important;background:#101012!important}
+  .foot{padding-bottom:calc(16px + env(safe-area-inset-bottom))!important}
+}
+</style></head><body>${LV.WATCH_TOPBAR}<div class="wrap"><div class="head"><div class="brand">FILM BEYOND IMAGINATION • FBI Live</div><div style="margin-top:8px"><span class="badge" id="status">Checking live status…</span></div><h1>${title}</h1><p id="viewers">FBI Live Stream</p>${LV.WATCH_ACTIONS}</div><div class="layout"><section><div class="card player"><video id="video" controls playsinline autoplay muted></video><div id="offline" class="offline" style="display:none"></div><div class="mobile-live-ui"><span class="mobile-live-status" id="mobileLiveStatus">CONNECTING…</span><span class="mobile-viewer-badge"><b id="mobileViewerCount">0</b> watching</span><div id="mobileReactionFloaters" class="mobile-reaction-floaters"></div><div class="mobile-reaction-rail"><button type="button" class="mobile-reaction-btn" data-mobile-reaction="👏" aria-label="Clap">👏</button><button type="button" class="mobile-reaction-btn" data-mobile-reaction="❤️" aria-label="Love">❤️</button><button type="button" class="mobile-reaction-btn heart" data-mobile-reaction="❤️" aria-label="Send heart">♥</button></div></div><div class="playerbar"><span class="nowq" id="streamState">Connecting…</span></div></div><div class="card past-broadcasts" id="pastBroadcasts" hidden><div class="past-head"><h2>Past broadcasts</h2><span class="badge" id="pastCount">0</span></div><div class="past-list" id="pastList"></div></div></section><aside class="card comments"><div class="comments-head"><h2>Live Comments</h2><span class="badge" id="commentCount">0</span></div><div id="commentList" class="comment-list"><div style="color:#777;font-size:9px;padding:10px 0">No comments yet.</div></div><form id="commentForm" class="comment-form"><input id="commentName" maxlength="60" placeholder="Your name"><textarea id="commentText" maxlength="500" placeholder="Write a comment…"></textarea><div class="comment-tools"><div class="emoji-popover" id="emojiPopover"><button type="button" class="emoji-open" id="emojiOpen" title="Add emoji">😊</button><emoji-picker id="emojiPicker" locale="en"></emoji-picker></div><button type="submit">Post Comment</button></div><div class="statusline" id="commentStatus"></div></form></aside></div><div class="foot">FBI Live • Live broadcast and viewer comments • viewer-badge-sync-1</div></div><script>
 const token=${tokenJs},hlsUrl=${JSON.stringify(hls)};const video=document.getElementById("video"),emojiOpen=document.getElementById("emojiOpen"),emojiPopover=document.getElementById("emojiPopover"),emojiPicker=document.getElementById("emojiPicker"),offline=document.getElementById("offline"),statusEl=document.getElementById("status"),viewers=document.getElementById("viewers"),streamState=document.getElementById("streamState"),commentList=document.getElementById("commentList"),commentCount=document.getElementById("commentCount"),commentForm=document.getElementById("commentForm"),commentName=document.getElementById("commentName"),commentText=document.getElementById("commentText"),commentStatus=document.getElementById("commentStatus");const sessionKey=crypto.randomUUID();let player=null,live=false,replayMode=false,replayPending=false,replayTimer=0;const mobileFloatingComments=document.getElementById("mobileFloatingComments"),mobileReactionFloaters=document.getElementById("mobileReactionFloaters"),mobileViewerCount=document.getElementById("mobileViewerCount"),mobileLiveStatus=document.getElementById("mobileLiveStatus");let mobileReactionIndex=0;const mobileLiveUi=document.querySelector(".mobile-live-ui");let mobileReactionHideTimer=0;function revealMobileReactions(){if(!mobileLiveUi)return;mobileLiveUi.classList.add("show-reactions");clearTimeout(mobileReactionHideTimer);mobileReactionHideTimer=setTimeout(function(){mobileLiveUi.classList.remove("show-reactions")},3200)}video.addEventListener("pointerup",revealMobileReactions);
 video.addEventListener("loadedmetadata",function(){if(replayMode)streamState.textContent="Replay ready"});
 video.addEventListener("error",function(){if(!replayMode)return;const err=video.error;streamState.textContent=err?"Replay playback error ("+String(err.code)+")":"Replay playback error"});
