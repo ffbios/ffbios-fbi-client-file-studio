@@ -4843,7 +4843,8 @@ ${LV.WATCH_CSS}
 .mobile-floating-comments,.mobile-floating-comment{display:none!important}
 @media(max-width:600px),(max-width:900px) and (orientation:landscape) and (pointer:coarse){
   /* Phones: video, then comments, then past broadcasts. */
-  .layout{display:flex!important;flex-direction:column;gap:0}
+  .layout{display:flex!important;flex-direction:column;align-items:stretch!important;gap:0}
+  .layout>*,.layout .player,.layout .comments,.layout .past-broadcasts{width:100%!important;max-width:100%!important;box-sizing:border-box;align-self:stretch!important}
   .layout>section{display:contents}
   .layout .player{order:1}
   .layout .comments{order:2}
