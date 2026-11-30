@@ -1777,20 +1777,45 @@ async function mergeBroadcastSession(streamId,sessionId){
     await fsp.rm(work,{recursive:true,force:true}).catch(()=>{});
   }
 }
-if(String(process.env.RECORDER_ROLE||"").trim().toLowerCase()!=="off"){
+// RECORDER_ROLE: "only" = the dedicated recorder service (records and
+// post-processes replays), "off" = web services that must not record (so a
+// website deploy never interrupts a recording), "on" = do both.
+// Unset: do both when run locally, but NOT on Railway. On 30 Nov 2026 the web
+// services had no RECORDER_ROLE, so a website container recorded the event;
+// two website deploys (16:49, 17:18) killed it mid-recording and ~6.5 hours of
+// the broadcast were lost. On Railway only a service that says so records.
+const RECORDER_ROLE=String(process.env.RECORDER_ROLE||"").trim().toLowerCase();
+const ON_RAILWAY=!!(process.env.RAILWAY_ENVIRONMENT||process.env.RAILWAY_ENVIRONMENT_NAME||process.env.RAILWAY_SERVICE_ID);
+const RECORDER_ENABLED=RECORDER_ROLE==="only"||RECORDER_ROLE==="on"||(!RECORDER_ROLE&&!ON_RAILWAY);
+console.log("Recorder role:",RECORDER_ROLE||"(unset)",RECORDER_ENABLED?"- this service records live broadcasts":"- this service does not record");
+if(RECORDER_ENABLED){
   setTimeout(()=>{backfillRecordingOptimize();const t=setInterval(backfillRecordingOptimize,2*60*1000);if(t.unref)t.unref()},90*1000).unref?.();
 }
 const streamStatusRefreshes=new Map();
 const streamOfflineSince=new Map();
 const STREAM_OFFLINE_GRACE_MS=15000;
 
-// RECORDER_ROLE: "only" = the dedicated recorder service (records and
-// post-processes replays), "off" = web services that must not record (so a
-// website deploy never interrupts a recording). Unset = do both (default).
-const RECORDER_ROLE=String(process.env.RECORDER_ROLE||"").trim().toLowerCase();
-const RECORDER_ENABLED=RECORDER_ROLE!=="off";
-if(RECORDER_ROLE)console.log("Recorder role:",RECORDER_ROLE);
+// Save what has been recorded when the container is asked to stop (a deploy,
+// a restart). Without this the in-progress piece was simply killed: its
+// storage upload never completed and the footage was gone. Each recording is
+// stopped cleanly (FFmpeg finishes the file, the upload completes, the row is
+// marked completed) and is then joined with the rest of the broadcast.
+let shuttingDown=false;
+async function saveRecordingsAndExit(signal){
+  if(shuttingDown)return;
+  shuttingDown=true;
+  const ids=[...activeStreamRecordings.keys()];
+  console.log("Shutdown ("+signal+"): saving "+ids.length+" active recording(s) before exit.");
+  const hardStop=setTimeout(()=>{console.error("Shutdown: recordings did not finish saving in time.");process.exit(0)},25000);
+  try{await Promise.allSettled(ids.map(id=>stopStreamRecording(id)))}catch{}
+  clearTimeout(hardStop);
+  process.exit(0);
+}
+if(RECORDER_ENABLED){
+  for(const sig of ["SIGTERM","SIGINT"])process.on(sig,()=>{saveRecordingsAndExit(sig)});
+}
 async function startStreamRecording(row){
+  if(shuttingDown)return;
   if(!RECORDER_ENABLED)return;
   if(!row?.id||activeStreamRecordings.has(row.id)||!row.record_enabled||!ffmpegPath||!s3Ready())return;
   if(Date.now()<(streamRecordingRetryAt.get(row.id)||0))return;
@@ -5119,6 +5144,15 @@ async function loadReplay(){
     }
     replayPending=false;
     clearTimeout(replayTimer);
+    // refresh() runs every 15 seconds while the stream is offline. If this
+    // replay is already loaded, leave the player alone: reloading it here sent
+    // viewers back to 0:00 every 15 seconds, so only the first ~14 seconds of
+    // a broadcast could ever be watched.
+    if(replayMode&&d.recording&&d.recording.id&&window.fbiReplayId===d.recording.id&&video.currentSrc&&!video.error){
+      video.style.display="block";
+      offline.style.display="none";
+      return true;
+    }
     replayMode=true;
     clearPlayer();
     video.style.display="block";
