@@ -1607,6 +1607,7 @@ const streamRecordingRetryAt=new Map();
 const streamRecordingFailures=new Map();
 const RECORDING_HEARTBEAT_MS=10000;
 const RECORDING_STALE_MS=45000;
+const RECORDING_STALL_MS=60000;   // no new video for this long = the recorder is stuck
 const RECORDING_MIN_BYTES=64*1024;
 const RECORDING_OPTIMIZE_MIN_BYTES=256*1024;
 const RECORDING_TMP_DIR=path.join(require("os").tmpdir(),"fbi-recordings");
@@ -1851,8 +1852,15 @@ async function startStreamRecordingImpl(row){
     throw e;
   }
 
+  // HLS input safety: FFmpeg's defaults wait forever on a network read
+  // (rw_timeout 0) and re-poll an unchanging playlist 1000 times, so one hung
+  // connection to the ingest server froze the recording for hours. Give up on
+  // a dead read after 15 s and on a playlist that stops moving after ~20
+  // polls; FFmpeg then exits, the piece is saved and a new one starts.
+  const hlsSafety=input.startsWith("http")?["-rw_timeout","15000000","-m3u8_hold_counters","20","-seg_max_retry","3"]:[];
   const proc=spawn(ffmpegPath,[
     "-hide_banner","-loglevel","warning",
+    ...hlsSafety,
     "-i",input,
     "-map","0:v:0","-map","0:a:0?",
     "-c:v","libx264","-preset","veryfast","-crf","20","-maxrate","8M","-bufsize","16M",
@@ -1884,7 +1892,24 @@ async function startStreamRecordingImpl(row){
     leavePartsOnError:false
   }).done();
 
+  // Stall watchdog. The heartbeat only proved the Node process was alive, not
+  // that video was arriving: on 30 Nov 2026 FFmpeg stopped producing output at
+  // ~14:59 while the stream stayed live, and the heartbeat kept the dead
+  // recording "alive" until 16:49. If the file stops growing, end this piece
+  // (everything written so far is kept) and let the stream monitor start a new
+  // one; the pieces are joined into one replay after the broadcast.
+  let lastBytes=0,lastGrowthAt=Date.now();
   const heartbeat=setInterval(()=>{
+    if(bytes>lastBytes){lastBytes=bytes;lastGrowthAt=Date.now()}
+    else if(!active.stopRequested&&!active.stalled&&Date.now()-lastGrowthAt>RECORDING_STALL_MS){
+      active.stalled=true;
+      console.error("Stream recording stalled, starting a new piece:",JSON.stringify({
+        streamId:row.id,recordingId:id,bytes,silentSeconds:Math.round((Date.now()-lastGrowthAt)/1000),stderr:stderr.slice(-1500)
+      }));
+      try{proc.kill("SIGINT")}catch{}
+      const hard=setTimeout(()=>{if(proc.exitCode===null&&proc.signalCode===null){try{proc.kill("SIGKILL")}catch{}}},8000);
+      if(hard.unref)hard.unref();
+    }
     pool.query("UPDATE stream_recordings SET heartbeat_at=now(),size_bytes=$2 WHERE id=$1 AND status='recording'",[id,bytes])
       .catch(e=>console.warn("Recording heartbeat failed:",e?.message||e));
   },RECORDING_HEARTBEAT_MS);
@@ -1931,7 +1956,7 @@ async function startStreamRecordingImpl(row){
     return finalizePromise;
   };
 
-  const active={id,proc,stopRequested:false,finish:()=>finalize("completed","")};
+  const active={id,proc,stopRequested:false,stalled:false,finish:()=>finalize("completed","")};
   activeStreamRecordings.set(row.id,active);
 
   proc.on("error",async err=>{
@@ -1946,7 +1971,7 @@ async function startStreamRecordingImpl(row){
     // when the live playlist disappears because the broadcaster stopped. The
     // output is fragmented MP4, so everything written so far is playable:
     // keep any real recording instead of throwing the broadcast away.
-    const normalStop=active.stopRequested;
+    const normalStop=active.stopRequested||active.stalled;
     const status=(bytes>=RECORDING_MIN_BYTES||(bytes>0&&(code===0||normalStop)))?"completed":"failed";
     const failure=status==="failed"
       ?(stderr||((code===null?"FFmpeg was terminated by signal "+String(signal||"unknown"):"FFmpeg exited with code "+String(code))+"; bytes captured: "+bytes))
