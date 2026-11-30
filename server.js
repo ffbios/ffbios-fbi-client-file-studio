@@ -1626,6 +1626,31 @@ function runFfmpeg(args,timeoutMs){
     p.on("close",code=>{clearTimeout(t);resolve({code,stderr:err})});
   });
 }
+// Reads a piece to the end the same way the concat join does (stream copy
+// with the H.264 Annex B filter). If FFmpeg reports any error, the ending is
+// broken: re-cut the piece a little shorter (stream copy, no re-encode) until
+// it reads cleanly. Returns the piece's playable length and how much was cut.
+async function readsCleanly(file){
+  const r=await runFfmpeg(["-hide_banner","-loglevel","error","-i",file,"-map","0","-c","copy","-bsf:v","h264_mp4toannexb","-f","null","-"]);
+  return r.code===0&&!String(r.stderr||"").trim();
+}
+async function prepareJoinPiece(file){
+  const seconds=parseFfmpegDuration((await runFfmpeg(["-hide_banner","-i",file],60000)).stderr);
+  if(!(seconds>0))throw new Error("Piece has no duration: "+path.basename(file));
+  if(await readsCleanly(file))return {seconds,trimmed:0};
+  const fixed=file+".trim.mp4";
+  for(const cut of [3,10,30,120]){
+    if(seconds-cut<5)break;
+    const r=await runFfmpeg(["-hide_banner","-loglevel","error","-y","-i",file,"-t",String(Math.floor(seconds-cut)),"-map","0","-c","copy","-movflags","+faststart","-f","mp4",fixed]);
+    if(r.code===0&&await readsCleanly(fixed)){
+      await fsp.rename(fixed,file);
+      const now=parseFfmpegDuration((await runFfmpeg(["-hide_banner","-i",file],60000)).stderr);
+      return {seconds:now,trimmed:Math.round((seconds-now)*10)/10};
+    }
+  }
+  await fsp.unlink(fixed).catch(()=>{});
+  throw new Error("Piece is damaged and could not be repaired: "+path.basename(file));
+}
 function parseFfmpegDuration(text){
   const m=String(text||"").match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
   return m?Number(m[1])*3600+Number(m[2])*60+Number(m[3]):0;
@@ -1758,14 +1783,28 @@ async function mergeBroadcastSession(streamId,sessionId){
       await require("stream/promises").pipeline(get.Body,fs.createWriteStream(f));
       list.push("file '"+f.replace(/'/g,"'\\''")+"'");
     }
+    // A piece whose recorder was killed or stalled can end in a half-written
+    // frame. The concat demuxer stops at that frame and quietly drops every
+    // later piece (30 Nov 2026: the joined replay lost its last 2.5 hours).
+    // Check each piece reads cleanly to the end, trimming a broken ending.
+    let sum=0;const trims=[];
+    for(let i=0;i<pieces.length;i++){
+      const prep=await prepareJoinPiece(path.join(work,"part"+i+".mp4"));
+      sum+=prep.seconds;
+      if(prep.trimmed)trims.push({recordingId:pieces[i].id,trimmedSeconds:prep.trimmed});
+    }
+    if(trims.length)console.warn("Broadcast join: trimmed broken piece endings:",JSON.stringify({recordingId:id,trims}));
     await fsp.writeFile(path.join(work,"list.txt"),list.join("\n")+"\n");
     const out=path.join(work,"full.mp4");
     const r=await runFfmpeg(["-hide_banner","-loglevel","error","-y","-f","concat","-safe","0","-i",path.join(work,"list.txt"),"-map","0","-c","copy","-movflags","+faststart","-f","mp4",out]);
     const st=await fsp.stat(out).catch(()=>null);
     if(r.code!==0||!st)throw new Error("Join failed: "+String(r.stderr||"").slice(-500));
+    // FFmpeg can report a demux error and still exit 0 with a short file.
+    if(String(r.stderr||"").trim())throw new Error("Join reported errors: "+String(r.stderr).slice(-500));
     const duration=parseFfmpegDuration((await runFfmpeg(["-hide_banner","-i",out],60000)).stderr);
-    const sum=pieces.reduce((a,p)=>a+Math.max(0,(new Date(p.ended_at)-new Date(p.started_at))/1000),0);
-    if(!(duration>0)||duration<sum*0.6)throw new Error("Joined replay too short ("+Math.round(duration)+"s of ~"+Math.round(sum)+"s)");
+    // The joined replay must be as long as its pieces (measured from the files,
+    // not wall-clock time), within a few seconds.
+    if(!(duration>0)||Math.abs(duration-sum)>Math.max(10,sum*0.005))throw new Error("Joined replay length "+Math.round(duration)+"s does not match its pieces ("+Math.round(sum)+"s)");
     await new Upload({client:s3,params:{Bucket:bucket(),Key:storageKey,Body:fs.createReadStream(out),ContentType:"video/mp4",CacheControl:"private, max-age=31536000"},queueSize:2,partSize:64*1024*1024,leavePartsOnError:false}).done();
     await pool.query("UPDATE stream_recordings SET status='completed',optimize_state='done',size_bytes=$2,duration_seconds=$3 WHERE id=$1",[id,st.size,duration]);
     console.log("Broadcast joined:",JSON.stringify({recordingId:id,streamId,pieces:pieces.length,seconds:Math.round(duration),bytes:st.size,ms:Date.now()-t0}));

@@ -17,4 +17,4 @@ never Node, so the recorder could not save the piece in progress on a deploy
 or restart. `RAILWAY_DEPLOYMENT_DRAINING_SECONDS=60` on this service gives it
 time to finish saving.
 
-recorder-version: 3
+recorder-version: 4
