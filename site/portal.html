@@ -844,7 +844,7 @@ async function api(url,opt={}){
     clearTimeout(timeoutId);
   }
 }
-const PART_SIZE=32*1024*1024,PART_CONCURRENCY=2,FILE_CONCURRENCY=1,MAX_HASH_BEFORE_UPLOAD=512*1000*1000,MAX_PARTS=10000,UPLOAD_PART_STALL_MS=2*60*1000;
+const PART_SIZE=32*1024*1024,PART_CONCURRENCY=4,FILE_CONCURRENCY=4,MAX_HASH_BEFORE_UPLOAD=100*1000*1000,MAX_PARTS=10000,UPLOAD_PART_STALL_MS=2*60*1000;
 
 function setAuthMode(mode){
   authMode=mode==="login"?"login":"signup";
@@ -961,18 +961,40 @@ function openPortalPreview(f){
   m.onclick=function(e){if(e.target===m)m.remove()};
 }
 
+// ---- Icon buttons for file cards ----------------------------------------
+const FBI_ICONS={
+  eye:'<path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/>',
+  download:'<path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19.5h14"/>',
+  star:'<path d="m12 3.8 2.5 5.2 5.7.7-4.2 3.9 1.1 5.6L12 16.4l-5.1 2.8 1.1-5.6-4.2-3.9 5.7-.7z"/>',
+  trash:'<path d="M4.5 7h15M9.5 7V4.5h5V7m-8 0 .8 12.5h9.4L17.5 7M10.3 10.5v5.5M13.7 10.5v5.5"/>',
+  restore:'<path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3M4.5 4.5v4h4"/>',
+  x:'<path d="M6.5 6.5l11 11m0-11-11 11"/>',
+  play:'<path d="M8 5.5v13l10.5-6.5z"/>'
+};
+function fbiIcon(name,filled){return '<svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="'+(filled?"currentColor":"none")+'" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'+(FBI_ICONS[name]||"")+'</svg>'}
+function fileTypeLabel(f){const ext=String(f&&f.original_name||"").split(".").pop();return ext&&ext.length<=5&&ext!==f.original_name?ext.toUpperCase():(String(f&&f.mime_type||"").split("/")[1]||"FILE").toUpperCase()}
+function cardIconBtn(icon,label,attrs,extraClass,filled){return '<button type="button" class="fbi-ibtn'+(extraClass?" "+extraClass:"")+'" '+attrs+' title="'+label+'" aria-label="'+label+'">'+fbiIcon(icon,filled)+'</button>'}
+function cardIconLink(icon,label,href){return '<a class="fbi-ibtn" href="'+href+'" target="_blank" rel="noreferrer" title="'+label+'" aria-label="'+label+'">'+fbiIcon(icon)+'</a>'}
+function setStarButton(b,on){b.classList.toggle("is-on",on);b.innerHTML=fbiIcon("star",on);b.title=b.ariaLabel=on?"Remove from highlights":"Add to highlights"}
+
 function renderProjectFiles(){
   const box=document.querySelector("#portalFiles");if(!box)return;
   const files=current&&Array.isArray(current.files)?current.files:[];
   if(!files.length){box.innerHTML='<div class="empty">No files in this project yet.</div>';return}
   const ro=!!current.read_only;
+  box.classList.add("fbi-filegrid");
   box.innerHTML=files.map(function(f){
-    const type=mediaType(f),thumb=type==="image"?'<img src="/api/portal/thumb/'+encodeURIComponent(f.id)+'?w=640&h=480" alt="" loading="lazy">':type==="video"?'<video src="/api/portal/media/'+encodeURIComponent(f.id)+'" muted playsinline preload="metadata"></video><span class="playbadge">▶</span>':'<div style="min-height:150px;display:grid;place-items:center;font-size:28px">'+(type==="audio"?"♪":type==="pdf"?"PDF":"FILE")+'</div>';
-    return '<article class="media" data-id="'+esc(f.id)+'"><div class="media-thumb">'+thumb+'</div><div class="media-body"><div class="media-name" title="'+esc(f.original_name)+'">'+esc(f.original_name)+'</div><div class="media-meta">'+fmt(f.size_bytes||0)+' • '+esc(f.mime_type||"")+'</div></div><div class="media-foot"><button type="button" data-preview="'+esc(f.id)+'">Preview</button><a href="'+portalFileUrl(f,true)+'" target="_blank" rel="noreferrer">Download</a><button type="button" class="iconbtn" data-project-fav="'+esc(f.id)+'">'+(f.favorite===true?"★":"☆")+'</button>'+(!current.can_manage?"":'<button type="button" class="iconbtn" data-project-trash="'+esc(f.id)+'">Trash</button>')+'</div></article>';
+    const type=mediaType(f),thumb=type==="image"?'<img src="/api/portal/thumb/'+encodeURIComponent(f.id)+'?w=640&h=480" alt="" loading="lazy" decoding="async">':type==="video"?'<video src="/api/portal/media/'+encodeURIComponent(f.id)+'#t=1" muted playsinline preload="metadata"></video><span class="playbadge">'+fbiIcon("play",true)+'</span>':'<div class="media-fileicon">'+(type==="audio"?"♪":type==="pdf"?"PDF":"FILE")+'</div>';
+    const fav=f.favorite===true,favLabel=fav?"Remove from highlights":"Add to highlights";
+    return '<article class="media" data-id="'+esc(f.id)+'"><div class="media-thumb" data-preview="'+esc(f.id)+'">'+thumb+'</div><div class="media-body"><div class="media-name" title="'+esc(f.original_name)+'">'+esc(f.original_name)+'</div><div class="media-meta"><span>'+fmt(f.size_bytes||0)+'</span><span class="media-type">'+esc(fileTypeLabel(f))+'</span></div></div><div class="media-foot">'+
+      cardIconBtn("eye","Preview",'data-preview="'+esc(f.id)+'"')+
+      cardIconLink("download","Download",portalFileUrl(f,true))+
+      cardIconBtn("star",favLabel,'data-project-fav="'+esc(f.id)+'"',fav?"is-star is-on":"is-star",fav)+
+      (!current.can_manage?"":cardIconBtn("trash","Move to Trash",'data-project-trash="'+esc(f.id)+'"',"is-danger"))+
+    '</div></article>';
   }).join("");
   box.querySelectorAll("[data-preview]").forEach(function(b){b.onclick=function(){openPortalPreview(files.find(function(x){return x.id===b.dataset.preview}))}});
-  box.querySelectorAll("[data-favorite]").forEach(function(){});
-  box.querySelectorAll("[data-project-fav]").forEach(function(b){b.onclick=async function(){const f=files.find(function(x){return x.id===b.dataset.projectFav});try{await api("/api/portal/files/"+encodeURIComponent(b.dataset.projectFav)+"/favorite",{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({favorite:!(f&&f.favorite===true)})});if(f)f.favorite=!(f.favorite===true);renderProjectFiles()}catch(e){toastPortal(e.message)}}});
+  box.querySelectorAll("[data-project-fav]").forEach(function(b){b.onclick=async function(){const f=files.find(function(x){return x.id===b.dataset.projectFav});const next=!(f&&f.favorite===true);setStarButton(b,next);try{await api("/api/portal/files/"+encodeURIComponent(b.dataset.projectFav)+"/favorite",{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({favorite:next})});if(f)f.favorite=next}catch(e){setStarButton(b,!next);toastPortal(e.message)}}});
   box.querySelectorAll("[data-project-trash]").forEach(function(b){b.onclick=async function(){if(!confirm("Move this file to Trash?"))return;try{await api("/api/portal/files/"+encodeURIComponent(b.dataset.projectTrash),{method:"DELETE"});toastPortal("File moved to Trash.");await openProject(current.id)}catch(e){toastPortal(e.message)}}});
 }
 function renderPortalCurrent(){
@@ -1410,9 +1432,12 @@ function setupStudioDashboardUi(){
 
 function libraryFileCard(f,view){
   const type=mediaType(f),thumb=type==="image"?'<img src="/api/portal/thumb/'+encodeURIComponent(f.id)+'?w=640&h=480" alt="" loading="lazy">':type==="video"?'<video src="/api/portal/media/'+encodeURIComponent(f.id)+'" muted playsinline preload="metadata"></video>':'<div style="font-size:30px;color:#777">'+(type==="pdf"?"PDF":type==="audio"?"♪":"FILE")+'</div>';
-  const fav=f.favorite===true;
-  const actions=view==="trash"?'<button type="button" class="btn primary" data-restore-file="'+esc(f.id)+'">Restore</button><button type="button" class="btn danger" data-permanent-file="'+esc(f.id)+'">Delete</button>':'<button type="button" class="btn" data-fav-file="'+esc(f.id)+'">'+(fav?"★":"☆")+'</button><button type="button" class="btn" data-trash-file="'+esc(f.id)+'">Trash</button>';
-  return '<article class="library-card"><div class="library-thumb">'+thumb+'</div><div class="library-info"><div class="library-name" title="'+esc(f.original_name)+'">'+esc(f.original_name)+'</div><div class="library-meta">'+esc(f.project_name||"Project")+' • '+fmt(f.size_bytes||0)+'</div></div><div class="library-actions"><button type="button" class="btn" data-lib-preview="'+esc(f.id)+'">Preview</button><a class="btn" href="'+portalFileUrl(f,true)+'" target="_blank" rel="noreferrer">Download</a>'+actions+'</div></article>';
+  const fav=f.favorite===true,id=esc(f.id);
+  const actions=view==="trash"
+    ?cardIconBtn("restore","Restore",'data-restore-file="'+id+'"',"is-accent")+cardIconBtn("x","Delete forever",'data-permanent-file="'+id+'"',"is-danger")
+    :cardIconBtn("star",fav?"Remove from highlights":"Add to highlights",'data-fav-file="'+id+'"',fav?"is-star is-on":"is-star",fav)+cardIconBtn("trash","Move to Trash",'data-trash-file="'+id+'"',"is-danger");
+  const thumbBox=type==="image"||type==="video"?thumb+(type==="video"?'<span class="playbadge">'+fbiIcon("play",true)+'</span>':''):'<div class="media-fileicon">'+(type==="pdf"?"PDF":type==="audio"?"♪":"FILE")+'</div>';
+  return '<article class="media"><div class="media-thumb" data-lib-preview="'+id+'">'+thumbBox+'</div><div class="media-body"><div class="media-name" title="'+esc(f.original_name)+'">'+esc(f.original_name)+'</div><div class="media-meta"><span class="media-project">'+esc(f.project_name||"Project")+'</span><span>'+fmt(f.size_bytes||0)+'</span></div></div><div class="media-foot">'+cardIconBtn("eye","Preview",'data-lib-preview="'+id+'"')+cardIconLink("download","Download",portalFileUrl(f,true))+actions+'</div></article>';
 }
 async function renderLibraryView(view,q){
   const target=view==="all"?"#myFilesGrid":view==="favorites"?"#favoritesGrid":view==="recent"?"#recentGrid":"#trashGrid",box=document.querySelector(target);if(!box)return;
@@ -1420,6 +1445,7 @@ async function renderLibraryView(view,q){
   try{
     const ep=view==="trash"?"/api/portal/trash":"/api/portal/files?view="+encodeURIComponent(view)+(q?"&q="+encodeURIComponent(q):"");
     const d=await api(ep),files=Array.isArray(d.files)?d.files:[];
+    box.classList.toggle("fbi-filegrid",files.length>0);
     box.innerHTML=files.length?files.map(function(f){return libraryFileCard(f,view)}).join(""):'<div class="empty-action">No files here yet.</div>';
     box.querySelectorAll("[data-lib-preview]").forEach(function(b){b.onclick=function(){openPortalPreview(files.find(function(x){return x.id===b.dataset.libPreview}))}});
     box.querySelectorAll("[data-fav-file]").forEach(function(b){b.onclick=async function(){const f=files.find(function(x){return x.id===b.dataset.favFile});try{await api("/api/portal/files/"+encodeURIComponent(b.dataset.favFile)+"/favorite",{method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({favorite:!(f&&f.favorite===true)})});await renderLibraryView(view,q);if(view!=="favorites")await renderLibraryView("favorites")}catch(e){toastPortal(e.message)}}});
@@ -1778,7 +1804,21 @@ async function fileFingerprint(item){
   }
   item.status="uploading";scheduleRender();
 }
-async function refreshProjectAfterUpload(item){try{await openProject(item.projectId);await loadProjects();uploadRender()}catch(err){console.error("Project refresh after upload failed:",err)}}
+// Reloading the project redraws every thumbnail, so while a batch is uploading
+// it runs at most every few seconds instead of after each finished file, and
+// once more shortly after the last file of the batch.
+let projectRefreshTimer=0,projectRefreshLast=0;const projectRefreshIds=new Set();
+function uploadsBusy(){return [...uploadItems.values()].some(x=>x.status==="queued"||x.status==="starting"||x.status==="uploading"||x.status==="checking")}
+function refreshProjectAfterUpload(item){
+  projectRefreshIds.add(item.projectId);
+  if(projectRefreshTimer)return;
+  const delay=uploadsBusy()?Math.max(400,6000-(Date.now()-projectRefreshLast)):400;
+  projectRefreshTimer=setTimeout(async()=>{
+    projectRefreshTimer=0;projectRefreshLast=Date.now();
+    const ids=[...projectRefreshIds];projectRefreshIds.clear();
+    try{if(current&&ids.includes(current.id))await openProject(current.id);await loadProjects();uploadRender()}catch(err){console.error("Project refresh after upload failed:",err)}
+  },delay);
+}
 let renderTimer=0;function scheduleRender(){if(renderTimer)return;renderTimer=setTimeout(()=>{renderTimer=0;uploadRender()},120)}
 function put(url,blob,item,onProgress,headers={}){
   return new Promise((resolve,reject)=>{
@@ -1904,7 +1944,6 @@ async function portalUploadOne(item,recoveryAttempts=0){
         if(!signedQueue.length)return;
         const pn=signedQueue.shift(),signed=signedByPart.get(pn);signedByPart.delete(pn);
         if(!signed||!signed.url)throw new Error("Could not prepare upload part "+pn);
-        await uploadPart(pn,signed);
         const uploadedPart=await uploadPart(pn,signed);partsByNumber.set(pn,{partNumber:pn,etag:uploadedPart||""});
         await ensureSignedWindow();
       }
@@ -2171,6 +2210,35 @@ body.creative-studio .portal-view .rv-starpick button:focus-visible{outline:2px 
 @media(max-width:1100px){.rv-layout{grid-template-columns:1fr}.rv-side{position:static;order:-1}}
 @media(max-width:980px){.auth-reviews-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:720px){.auth{gap:0}.auth-reviews{padding:28px 16px 34px;border-top:1px solid #25252a;background:#0c0c0f}.auth-reviews-grid,.rv-wall{grid-template-columns:1fr}.auth-reviews-head h2{font-size:25px}.rv-form .rv-row{grid-template-columns:1fr}}
+</style>
+<style id="fbi-file-cards-v2">
+/* File cards: even photo frames, readable names, one row of icon buttons. */
+.fbi-filegrid{display:grid!important;grid-template-columns:repeat(auto-fill,minmax(210px,1fr))!important;gap:16px!important}
+.fbi-filegrid .media{position:relative;display:flex;flex-direction:column;min-width:0;border:1px solid var(--studio-border,#2A261C)!important;border-radius:16px!important;overflow:hidden;background:var(--studio-card,#17150F)!important;transition:transform .25s ease,border-color .25s ease,box-shadow .25s ease}
+.fbi-filegrid .media:hover{transform:translateY(-3px);border-color:rgba(233,185,73,.45)!important;box-shadow:0 18px 40px rgba(0,0,0,.45)}
+.fbi-filegrid .media-thumb{position:relative;aspect-ratio:4/3;min-height:0!important;background:#0b0a08!important;overflow:hidden;cursor:zoom-in}
+.fbi-filegrid .media-thumb img,.fbi-filegrid .media-thumb video{width:100%!important;height:100%!important;object-fit:cover!important;display:block;background:#0b0a08;transition:transform .6s cubic-bezier(.2,.7,.2,1)}
+.fbi-filegrid .media:hover .media-thumb img,.fbi-filegrid .media:hover .media-thumb video{transform:scale(1.045)}
+.fbi-filegrid .media-thumb .playbadge{position:absolute;right:10px;bottom:10px;width:30px;height:30px;border-radius:50%;display:grid;place-items:center;background:rgba(0,0,0,.6);color:#fff;border:1px solid rgba(255,255,255,.25);backdrop-filter:blur(6px)}
+.fbi-filegrid .media-thumb .playbadge svg{width:12px;height:12px;margin-left:2px}
+.fbi-filegrid .media-fileicon{height:100%;display:grid;place-items:center;font:800 22px/1 "Manrope",system-ui,sans-serif;letter-spacing:.08em;color:var(--studio-muted,#A39C8A)}
+.fbi-filegrid .media-body{padding:12px 14px 10px!important;min-width:0}
+.fbi-filegrid .media-name{font:700 13px/1.35 "Manrope",system-ui,sans-serif!important;color:var(--studio-text,#F3EEE2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;letter-spacing:0}
+.fbi-filegrid .media-meta{display:flex;align-items:center;gap:8px;margin-top:6px!important;font:600 11.5px/1 "Manrope",system-ui,sans-serif!important;color:var(--studio-muted,#A39C8A);white-space:nowrap;overflow:hidden}
+.fbi-filegrid .media-meta .media-type{padding:3px 6px;border-radius:5px;background:rgba(233,185,73,.1);color:var(--studio-gold,#E9B949);font-size:10px;letter-spacing:.06em}
+.fbi-filegrid .media-meta .media-project{overflow:hidden;text-overflow:ellipsis;min-width:0}
+.fbi-filegrid .media-meta .media-project:after{content:"•";margin-left:8px;opacity:.6}
+.fbi-filegrid .media-foot{display:grid!important;grid-auto-flow:column;grid-auto-columns:1fr;gap:6px!important;padding:0 12px 12px!important;border-top:0!important;margin-top:auto}
+.fbi-ibtn{display:inline-flex!important;align-items:center;justify-content:center;height:36px!important;min-width:0;padding:0!important;margin:0;border:1px solid var(--studio-border,#2A261C)!important;border-radius:10px!important;background:var(--studio-card2,#1A1813)!important;color:#d9d3c4!important;font-size:0!important;text-decoration:none!important;cursor:pointer;transition:background .18s ease,color .18s ease,border-color .18s ease,transform .12s ease}
+.fbi-ibtn svg{width:17px;height:17px;flex:none}
+.fbi-ibtn:hover{background:#25221a!important;color:#fff!important;border-color:#4a4330!important}
+.fbi-ibtn:active{transform:scale(.94)}
+.fbi-ibtn:focus-visible{outline:2px solid var(--studio-gold,#E9B949);outline-offset:2px}
+.fbi-ibtn.is-star.is-on{color:var(--studio-gold,#E9B949)!important;border-color:rgba(233,185,73,.45)!important;background:rgba(233,185,73,.1)!important}
+.fbi-ibtn.is-star:hover{color:var(--studio-gold,#E9B949)!important}
+.fbi-ibtn.is-danger:hover{color:#ff8a7a!important;border-color:rgba(224,122,95,.5)!important;background:rgba(224,122,95,.1)!important}
+.fbi-ibtn.is-accent{color:var(--studio-teal,#4FB3A9)!important}
+@media(max-width:560px){.fbi-filegrid{grid-template-columns:repeat(2,minmax(0,1fr))!important;gap:10px!important}.fbi-filegrid .media-body{padding:10px 10px 8px!important}.fbi-filegrid .media-name{font-size:12px!important}.fbi-filegrid .media-foot{padding:0 8px 8px!important;gap:4px!important}.fbi-ibtn{height:32px!important;border-radius:8px!important}.fbi-ibtn svg{width:15px;height:15px}}
 </style>
 <script>
 /* ---- Creative reviews ---- */

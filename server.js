@@ -6432,7 +6432,7 @@ async function signedFileUrl(fileId,tokenValue=null){
  const q=await pool.query("SELECT f.*,p.shared,p.share_token,p.expires_at FROM files f JOIN projects p ON p.id=f.project_id WHERE f.id=$1",[fileId]);if(!q.rowCount)return null;
  const f=q.rows[0];
  if(tokenValue!==null){
-   if(f.share_token!==tokenValue||!f.shared||(f.expires_at&&new Date(f.expires_at).getTime()<Date.now()))return null;
+   if(f.share_token!==tokenValue||!f.shared||f.trashed_at||(f.expires_at&&new Date(f.expires_at).getTime()<Date.now()))return null;
  } 
  if(!s3Ready())throw new Error("Cloud file storage is not ready");
  const url=await getSignedUrl(s3,new GetObjectCommand({Bucket:bucket(),Key:f.storage_path}),{expiresIn:900});
@@ -6637,7 +6637,8 @@ app.get("/api/public/share/:token",async(req,res)=>{
   if(!q.rowCount)return res.status(404).json({error:"This delivery link is invalid, disabled, or expired."});
   const p=q.rows[0];if(p.expires_at&&new Date(p.expires_at).getTime()<Date.now())return res.status(404).json({error:"This delivery link has expired."});
   if(!validShareSession(req,req.params.token))return res.status(401).json({error:"Client email required.",code:"CLIENT_EMAIL_REQUIRED"});
-  const f=await pool.query("SELECT id,original_name,relative_path,mime_type,size_bytes,created_at FROM files WHERE project_id=$1 ORDER BY relative_path ASC,created_at DESC",[p.id]);
+  // Trashed files never reach the client; starred files become the gallery's highlights.
+  const f=await pool.query("SELECT id,original_name,relative_path,mime_type,size_bytes,created_at,COALESCE(favorite,false) AS highlight FROM files WHERE project_id=$1 AND trashed_at IS NULL ORDER BY relative_path ASC,created_at DESC",[p.id]);
   const base=`${req.protocol}://${req.get("host")}`;
   const settings=await loadSettings();
   const creative=await creativeBrandingForProject(p.id);
@@ -6957,7 +6958,7 @@ app.get("/api/public/file/:id",async(req,res)=>{
 // gallery's JavaScript; they read Open Graph tags from the raw HTML and fetch
 // og:image. So /share/:token gets per-delivery meta tags injected server side
 // and /share/:token/preview.jpg serves a 1200x630 card built from the gallery.
-const SHARE_OG_W=1200,SHARE_OG_H=630,SHARE_OG_VERSION="v1";
+const SHARE_OG_W=1200,SHARE_OG_H=630,SHARE_OG_VERSION="v2-book";
 let shareIndexCache={mtime:0,html:""};
 async function shareIndexHtml(){
   const file=path.join(ROOT,"index.html");
@@ -6982,8 +6983,12 @@ async function loadSharePreviewInfo(tokenValue){
     WHERE project_id=$1 AND trashed_at IS NULL
     ORDER BY CASE WHEN mime_type LIKE 'image/%' THEN 0 WHEN mime_type LIKE 'video/%' THEN 1 ELSE 2 END,
       relative_path ASC,created_at DESC LIMIT 1`,[p.id]);
+  // Two photos for the open-photobook card: starred highlights first.
+  const spread=await pool.query(`SELECT id,original_name,storage_path,mime_type,project_id FROM files
+    WHERE project_id=$1 AND trashed_at IS NULL AND mime_type LIKE 'image/%'
+    ORDER BY COALESCE(favorite,false) DESC,relative_path ASC,created_at DESC LIMIT 4`,[p.id]);
   const creative=await creativeBrandingForProject(p.id);
-  return {project:p,counts:counts.rows[0]||{total:0,images:0,videos:0},cover:cover.rows[0]||null,creative};
+  return {project:p,counts:counts.rows[0]||{total:0,images:0,videos:0},cover:cover.rows[0]||null,spread:spread.rows,creative};
 }
 function sharePreviewDescription(info){
   const c=info.counts,parts=[];
@@ -7007,7 +7012,7 @@ function sharePreviewUsesCover(info){
 }
 function sharePreviewImageKey(info){
   const c=info.creative||{};
-  const sig=[SHARE_OG_VERSION,info.project.id,sharePreviewUsesCover(info)?info.cover.id:"card",info.project.name,info.counts.total,
+  const sig=[SHARE_OG_VERSION,info.project.id,sharePreviewUsesCover(info)?info.cover.id:"card",(info.spread||[]).map(f=>f.id).join(","),info.project.name,info.counts.total,
     c.watermark_enabled?1:0,c.watermark_type,c.watermark_text,c.watermark_opacity,c.watermark_position,c.watermark_size,c.logo_key,c.business_name].join("|");
   return crypto.createHash("sha1").update(sig).digest("hex");
 }
@@ -7040,8 +7045,65 @@ async function sharePreviewSource(f,creative){
   // so the creative's watermark is applied exactly as in the gallery.
   return {buf:await buildPreviewImage(f,1600,1600,creative),video:false};
 }
+// The link card shows the gallery as an open photo book: two highlight photos
+// on cream pages over a blurred, darkened copy of the first one, with the
+// project name underneath. Photos go through the gallery's preview builder, so
+// the creative's watermark is applied as in the gallery.
+async function buildSharePreviewBook(info){
+  const W=SHARE_OG_W,H=SHARE_OG_H;
+  const photos=[];
+  for(const f of info.spread||[]){
+    if(photos.length>=2)break;
+    try{photos.push(await buildPreviewImage(f,1000,1000,info.creative))}catch(e){console.warn("Share book photo skipped:",f.original_name,e?.message||e)}
+  }
+  if(photos.length<2)return null;
+  const accent=/^#[0-9a-f]{6}$/i.test(String(info.creative.accent_color||""))?info.creative.accent_color:"#e2c26b";
+  // Pages take the shape of the photos so each one is shown whole and large
+  // (same margins as the gallery's photo book).
+  const m0=await sharp(photos[0]).rotate().metadata();
+  const r0=m0.width&&m0.height?(m0.orientation>=5?m0.height/m0.width:m0.width/m0.height):1.5;
+  const pageRatio=Math.max(.6,Math.min(1.8,r0))*(1-.10)/(1-.064);
+  let pw=Math.min(550,Math.round(440*pageRatio)),ph=Math.round(pw/pageRatio);
+  if(ph>440){ph=440;pw=Math.round(ph*pageRatio)}
+  const bx=Math.round((W-pw*2)/2),by=Math.max(24,Math.round((H-120-ph)/2));
+  const bg=await sharp(photos[0]).rotate().resize(W,H,{fit:"cover"}).blur(30).modulate({brightness:.32,saturation:.8}).toBuffer();
+  const sx=Math.round(pw*.032),sy=Math.round(ph*.036),aw=pw-sx*2,ah=Math.round(ph*(1-.036-.064));
+  const layers=[];
+  // Book shadow, pages, and the darker paper toward the spine.
+  layers.push({input:Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="'+W+'" height="'+H+'">'+
+    '<defs><filter id="s" x="-20%" y="-20%" width="140%" height="160%"><feGaussianBlur stdDeviation="16"/></filter>'+
+    '<linearGradient id="l" x1="0" x2="1"><stop offset="0" stop-color="#e9e2d3"/><stop offset=".86" stop-color="#f5f0e6"/><stop offset="1" stop-color="#cfc6b3"/></linearGradient>'+
+    '<linearGradient id="r" x1="0" x2="1"><stop offset="0" stop-color="#cfc6b3"/><stop offset=".14" stop-color="#f5f0e6"/><stop offset="1" stop-color="#ece5d6"/></linearGradient></defs>'+
+    '<ellipse cx="'+W/2+'" cy="'+(by+ph+8)+'" rx="'+(pw*1.02)+'" ry="22" fill="#000" opacity=".7" filter="url(#s)"/>'+
+    '<rect x="'+(bx-4)+'" y="'+(by+4)+'" width="'+(pw*2+8)+'" height="'+ph+'" rx="8" fill="#d8cfbd"/>'+
+    '<rect x="'+bx+'" y="'+by+'" width="'+pw+'" height="'+ph+'" rx="6" fill="url(#l)"/>'+
+    '<rect x="'+(bx+pw)+'" y="'+by+'" width="'+pw+'" height="'+ph+'" rx="6" fill="url(#r)"/>'+
+    '</svg>'),left:0,top:0});
+  for(let i=0;i<2;i++){
+    const img=await sharp(photos[i]).rotate().resize(aw,ah,{fit:"inside"}).toBuffer();
+    const m=await sharp(img).metadata();
+    const left=bx+i*pw+sx+Math.round((aw-m.width)/2),top=by+sy+Math.round((ah-m.height)/2);
+    layers.push({input:Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="'+(m.width+24)+'" height="'+(m.height+24)+'"><filter id="d"><feGaussianBlur stdDeviation="5"/></filter><rect x="12" y="15" width="'+m.width+'" height="'+m.height+'" fill="#000" opacity=".28" filter="url(#d)"/></svg>'),left:left-12,top:top-12});
+    layers.push({input:img,left,top});
+  }
+  // Spine shading over both pages, then the title.
+  let title=String(info.project.name||"Your gallery").trim();if(title.length>40)title=title.slice(0,38)+"…";
+  const studio=String(info.creative.business_name||"Film Beyond Imagination").trim().slice(0,40);
+  const c=info.counts,what=[c.images?c.images+" PHOTOS":"",c.videos?c.videos+" VIDEOS":""].filter(Boolean).join(" · ");
+  layers.push({input:Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="'+W+'" height="'+H+'">'+
+    '<defs><linearGradient id="g" x1="0" x2="1"><stop offset="0" stop-color="#000" stop-opacity="0"/><stop offset=".5" stop-color="#000" stop-opacity=".28"/><stop offset="1" stop-color="#000" stop-opacity="0"/></linearGradient></defs>'+
+    '<rect x="'+(bx+pw-34)+'" y="'+by+'" width="68" height="'+ph+'" fill="url(#g)"/>'+
+    '<text x="'+W/2+'" y="'+(by+ph+64)+'" text-anchor="middle" font-family="DejaVu Serif,Georgia,serif" font-size="40" fill="#ffffff">'+escapeSvgText(title)+'</text>'+
+    '<text x="'+W/2+'" y="'+(by+ph+100)+'" text-anchor="middle" font-family="DejaVu Sans,Arial,sans-serif" font-size="17" font-weight="700" letter-spacing="4" fill="'+accent+'">'+escapeSvgText(["HIGHLIGHTS",what,studio.toUpperCase()].filter(Boolean).join("  ·  "))+'</text>'+
+    '</svg>'),left:0,top:0});
+  return sharp(bg).composite(layers).jpeg({quality:84,mozjpeg:true}).toBuffer();
+}
 async function buildSharePreviewJpeg(info){
   const W=SHARE_OG_W,H=SHARE_OG_H;
+  if(sharePreviewUsesCover(info)&&s3Ready()&&(info.spread||[]).length>=2){
+    try{const book=await buildSharePreviewBook(info);if(book)return book}
+    catch(e){console.warn("Share link photo-book card failed; using the cover photo:",e?.message||e)}
+  }
   if(sharePreviewUsesCover(info)&&s3Ready()){
     try{
       const {buf,video}=await sharePreviewSource(info.cover,info.creative);
@@ -7181,6 +7243,7 @@ app.get("/share/:token/manifest.webmanifest",async(req,res)=>{
   }
 });
 
+app.get("/gallery-book.js",(req,res)=>{res.type("application/javascript").set("Cache-Control","public, max-age=300");res.sendFile(path.join(ROOT,"gallery-book.js"));});
 app.get("/live-studio-addon.js",(req,res)=>{res.type("application/javascript").set("Cache-Control","no-store, no-cache, must-revalidate, proxy-revalidate");res.set("Pragma","no-cache");res.set("Expires","0");res.sendFile(path.join(ROOT,"live-studio-addon.js"));});
 app.get("/portal-manifest.webmanifest",(req,res)=>{
   res.type("application/manifest+json").set("Cache-Control","no-cache, no-store, must-revalidate").sendFile(path.join(ROOT,"portal-manifest.webmanifest"));

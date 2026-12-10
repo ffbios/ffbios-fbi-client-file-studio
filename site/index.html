@@ -475,6 +475,15 @@
    toward where faces usually are instead of the dead centre. */
 .fbi-gallery-hero-bg{background-image:var(--cover,none);background-position:var(--cover-pos,center)}
 .fbi-gallery-hero-bg.is-ready{transition:opacity .5s ease,filter .5s ease,background-position 1.2s ease}
+/* Cover slideshow: each photo drifts in slowly while it is shown. */
+.fbi-gallery-hero-bg{animation:fbiCoverDrift 9s cubic-bezier(.25,.6,.3,1) both}
+@keyframes fbiCoverDrift{from{transform:scale(1.14)}to{transform:scale(1.02)}}
+.fbi-hero-dots{position:absolute;right:28px;bottom:24px;z-index:3;display:flex;gap:6px}
+.fbi-hero-dots button{width:26px;height:16px;padding:0;border:0;background:none;cursor:pointer;display:grid;place-items:center}
+.fbi-hero-dots i{display:block;width:100%;height:3px;border-radius:3px;background:rgba(255,255,255,.32);transition:background .3s,transform .3s}
+.fbi-hero-dots button.on i{background:#f1d98a;transform:scaleY(1.2)}
+@media(max-width:640px){.fbi-hero-dots{right:50%;transform:translateX(50%);bottom:14px}}
+@media(prefers-reduced-motion:reduce){.fbi-gallery-hero-bg{animation:none}}
 .fbi-gallery-hero:after{content:"";position:absolute;inset:0;pointer-events:none;background:radial-gradient(circle at 50% 38%,rgba(255,255,255,.03),transparent 42%)}
 /* Friendlier client gallery: larger type, softer cards, guidance and an ending */
 .fbi-gallery-page{font-size:15px;-webkit-font-smoothing:antialiased}
@@ -706,6 +715,11 @@
 .app .admin-media-sub{font-size:12px}
 .app .admin-media-foot{padding:8px 10px;gap:6px}
 .app .admin-media-foot button,.app .admin-media-foot a{font-family:inherit;font-size:12px;padding:8px 6px;border-radius:9px}
+.admin-media-foot .fbi-ibtn{display:inline-flex;align-items:center;justify-content:center;height:36px;padding:0!important;font-size:0!important;color:#d9d6cf;border-radius:10px!important;transition:background .18s,color .18s,border-color .18s,transform .12s}
+.admin-media-foot .fbi-ibtn svg{width:17px;height:17px}
+.admin-media-foot .fbi-ibtn:hover{background:#242428;color:#fff;border-color:#45454c}
+.admin-media-foot .fbi-ibtn:active{transform:scale(.94)}
+.admin-media-foot .fbi-ibtn.is-danger:hover{color:#ff8a7a;border-color:rgba(224,122,95,.5);background:rgba(224,122,95,.1)}
 
 @media(max-width:1280px){.app .s2-row{grid-template-columns:1fr 1fr}.app .s2-chart{grid-column:span 2}}
 @media(max-width:1000px){.app .s2-hero{grid-template-columns:1fr}.app .s2-hero-stats{grid-template-rows:none;grid-template-columns:repeat(4,1fr)}.app .s2-hero-stats>div+div{border-top:0;border-left:1px solid rgba(255,255,255,.09)}.app .s2-hero-copy{padding:32px 28px 8px}}
@@ -951,7 +965,7 @@ function renderProjectMedia(files){
     let thumb='<div class="thumbico">'+icon(f.original_name)+'</div>';
     if(/^image\//.test(mime))thumb='<img src="/api/admin/thumb/'+f.id+'?w=360&h=540" loading="lazy" decoding="async" alt="">';
     else if(/^video\//.test(mime))thumb='<video src="'+url+'" muted autoplay loop playsinline preload="metadata" data-gallery-video></video>';
-    return '<article class="admin-media-card" data-file-card="'+f.id+'"><div class="admin-media-thumb">'+thumb+'<span class="badge">'+(mime.split('/')[0]||'file').toUpperCase()+'</span></div><div class="admin-media-meta"><div class="admin-media-name" title="'+esc(f.original_name)+'">'+esc(f.original_name)+'</div><div class="admin-media-sub">'+fmt(f.size_bytes||0)+' • '+esc(f.mime_type||'')+'</div></div><div class="admin-media-foot"><button data-prev="'+f.id+'">Preview</button><a href="'+url+'?download=1" target="_blank" rel="noreferrer">Download</a><button data-del="'+f.id+'">Delete</button></div></article>';
+    return '<article class="admin-media-card" data-file-card="'+f.id+'"><div class="admin-media-thumb">'+thumb+'<span class="badge">'+(mime.split('/')[0]||'file').toUpperCase()+'</span></div><div class="admin-media-meta"><div class="admin-media-name" title="'+esc(f.original_name)+'">'+esc(f.original_name)+'</div><div class="admin-media-sub">'+fmt(f.size_bytes||0)+' • '+esc(f.mime_type||'')+'</div></div><div class="admin-media-foot"><button class="fbi-ibtn" data-prev="'+f.id+'" title="Preview" aria-label="Preview">'+adminIcon('eye')+'</button><a class="fbi-ibtn" href="'+url+'?download=1" target="_blank" rel="noreferrer" title="Download" aria-label="Download">'+adminIcon('download')+'</a><button class="fbi-ibtn is-danger" data-del="'+f.id+'" title="Delete" aria-label="Delete">'+adminIcon('trash')+'</button></div></article>';
   }).join('');
   box.querySelectorAll('[data-file-card]').forEach(card=>card.ondblclick=function(){previewAdmin(files.find(x=>x.id===card.dataset.fileCard))});
   box.querySelectorAll('[data-del]').forEach(b=>b.onclick=async function(e){e.stopPropagation();if(!confirm('Delete this file?'))return;await api('/api/files/'+b.dataset.del,{method:'DELETE'});await openProject(current.id);toast('File deleted')});
@@ -962,12 +976,25 @@ async function saveProject(){
   const d=await api('/api/projects/'+current.id,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});current={...current,...d.project};loadProjects();toast('Project saved');
 }
 
+// Line icons shared by the admin file cards and the client gallery buttons.
+const ADMIN_ICONS={
+  eye:'<path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/>',
+  download:'<path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19.5h14"/>',
+  trash:'<path d="M4.5 7h15M9.5 7V4.5h5V7m-8 0 .8 12.5h9.4L17.5 7M10.3 10.5v5.5M13.7 10.5v5.5"/>',
+  heart:'<path d="M12 20s-7-4.4-9.2-8.6C1.3 8.4 3 5 6.4 5c2 0 3.5 1.1 4.3 2.6h2.6C14.1 6.1 15.6 5 17.6 5 21 5 22.7 8.4 21.2 11.4 19 15.6 12 20 12 20z"/>',
+  book:'<path d="M12 6.5C10 5 7 4.5 3.5 5v13c3.5-.5 6.5 0 8.5 1.5 2-1.5 5-2 8.5-1.5V5C17 4.5 14 5 12 6.5zm0 0v13"/>',
+  prev:'<path d="M14.5 6 8.5 12l6 6"/>',next:'<path d="m9.5 6 6 6-6 6"/>',
+  play:'<path d="M8 5.5v13l10.5-6.5z"/>',pause:'<path d="M8.5 5.5v13M15.5 5.5v13"/>',
+  expand:'<path d="M4.5 9.5v-5h5m5 0h5v5m0 5v5h-5m-5 0h-5v-5"/>'
+};
+function adminIcon(name,filled){return '<svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="'+(filled?'currentColor':'none')+'" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'+(ADMIN_ICONS[name]||'')+'</svg>'}
+
 let uploadQueue=[];
 let uploadTicker=null;
-const PART_CONCURRENCY=2;
-const FILE_CONCURRENCY=1;
+const PART_CONCURRENCY=4;
+const FILE_CONCURRENCY=4;
 const MIN_PART_SIZE=32*1024*1024;
-const MAX_HASH_BEFORE_UPLOAD=512*1000*1000;
+const MAX_HASH_BEFORE_UPLOAD=100*1000*1000;
 const MAX_PARTS=10000;
 const UPLOAD_PART_STALL_MS=2*60*1000;
 
@@ -1326,8 +1353,23 @@ async function uploadMultipart(item,session){
     });
   },5);
   item.loadedBytes=item.totalBytes;
-}async function uploadOne(item){
-  item.startedAt=item.startedAt||Date.now();item.status="queued";renderUploadQueue();
+}
+// Several files upload at once, and reloading the project redraws every
+// thumbnail, so the reload runs at most every few seconds during a batch.
+var adminRefreshTimer=0,adminRefreshLast=0,adminRefreshIds=new Set();
+function refreshAfterAdminUpload(projectId){
+  adminRefreshIds.add(projectId);
+  if(adminRefreshTimer)return;
+  var busy=uploadQueue.some(function(x){return x.status==="queued"||x.status==="uploading"||x.status==="checking"});
+  adminRefreshTimer=setTimeout(async function(){
+    adminRefreshTimer=0;adminRefreshLast=Date.now();
+    var ids=Array.from(adminRefreshIds);adminRefreshIds.clear();
+    try{await loadProjects();if(current&&ids.indexOf(current.id)>=0)await openProject(current.id)}catch(e){console.error("Project refresh after upload failed:",e)}
+  },busy?Math.max(400,6000-(Date.now()-adminRefreshLast)):400);
+}
+async function uploadOne(item){
+  // Marked busy right away so the queue never starts the same file twice.
+  item.startedAt=item.startedAt||Date.now();item.status="checking";renderUploadQueue();
   try{
     if(item.file.size<=MAX_HASH_BEFORE_UPLOAD){
       await prepareIntegrity(item);
@@ -1350,17 +1392,17 @@ async function uploadMultipart(item,session){
     if(session.deduplicated){
       stopUploadHeartbeat(item);
       item.status="deduplicated";item.loadedBytes=item.totalBytes;item.completedAt=Date.now();item.completionRemark="✓ FILE ALREADY STORED — no new upload required";renderUploadQueue();
-      await loadProjects();await openProject(item.projectId);toast("Already stored: "+item.file.name);return;
+      refreshAfterAdminUpload(item.projectId);toast("Already stored: "+item.file.name);return;
     }
     if(session.alreadyCompleted){
       stopUploadHeartbeat(item);
       item.status="completed";item.loadedBytes=item.totalBytes;item.completedAt=Date.now();item.error="";item.completionRemark="✓ FILE ALREADY STORED — recovered successfully";renderUploadQueue();
-      await loadProjects();await openProject(item.projectId);toast("Already completed: "+item.file.name);return;
+      refreshAfterAdminUpload(item.projectId);toast("Already completed: "+item.file.name);return;
     }
     if(session.mode==="single")await uploadSingle(item,session);else await uploadMultipart(item,session);
     stopUploadHeartbeat(item);
     item.status="completed";item.completedAt=Date.now();item.error="";item.completionRemark="✓ FILE UPLOAD COMPLETE — saved successfully";renderUploadQueue();
-    await loadProjects();await openProject(item.projectId);toast("Uploaded without quality loss: "+item.file.name);
+    refreshAfterAdminUpload(item.projectId);toast("Uploaded without quality loss: "+item.file.name);
   }catch(e){
     stopUploadHeartbeat(item);
     if(item.paused){item.status="paused";renderUploadQueue();return}
@@ -2650,6 +2692,7 @@ async function clientView(token){
         '</div>'+
         '<button type="button" class="fbi-gallery-scrollcue" id="scrollCue" aria-label="Scroll to your gallery">Scroll<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"></path></svg></button>'+
       '</section>'+
+      '<section id="galleryBook" aria-label="Highlights photo book"></section>'+
       '<main class="fbi-gallery-shell" id="galleryBody" style="background:#0b0b0d;color:#f4f3ef">'+
         (d.__offline?'<div class="fbi-gallery-favorite-note">You are offline. The gallery can still display cached information, but downloads require an internet connection.</div>':'')+
         '<div class="fbi-gallery-controls">'+
@@ -2733,12 +2776,12 @@ async function clientView(token){
             '<video class="fbi-gallery-video is-loading" muted autoplay loop playsinline preload="metadata" poster="'+media+'" data-video-src="/api/public/media/'+encodeURIComponent(f.id)+'?token='+encodeURIComponent(token)+'" data-fallback-src="/api/public/media/'+encodeURIComponent(f.id)+'?token='+encodeURIComponent(token)+'" aria-label="'+esc(f.original_name)+' preview"></video>'+
             '<span class="fbi-gallery-video-toggle">VIDEO HIGHLIGHT</span>'+
             (badge?'<span class="fbi-gallery-badge">'+badge+'</span>':'')+
-            '<div class="fbi-gallery-overlay"><div class="fbi-gallery-filetitle">'+esc(f.original_name)+'</div><div class="fbi-gallery-cardtools"><button class="fbi-gallery-iconbtn fav '+(fav?'active':'')+'" data-fav="'+esc(f.id)+'" aria-label="Favorite">♡</button><button class="fbi-gallery-iconbtn" data-dl="'+esc(f.id)+'" aria-label="Download">↓</button></div></div>'+
+            '<div class="fbi-gallery-overlay"><div class="fbi-gallery-filetitle">'+esc(f.original_name)+'</div><div class="fbi-gallery-cardtools"><button class="fbi-gallery-iconbtn fav '+(fav?'active':'')+'" data-fav="'+esc(f.id)+'" aria-label="Favorite">'+adminIcon('heart',fav)+'</button><button class="fbi-gallery-iconbtn" data-dl="'+esc(f.id)+'" aria-label="Download">'+adminIcon('download')+'</button></div></div>'+
           '</div>'
         :'<div class="fbi-gallery-media">'+
             '<img src="'+media+'" alt="" loading="'+(i<10?'eager':'lazy')+'" decoding="async">'+
             (badge?'<span class="fbi-gallery-badge">'+badge+'</span>':'')+
-            '<div class="fbi-gallery-overlay"><div class="fbi-gallery-filetitle">'+esc(f.original_name)+'</div><div class="fbi-gallery-cardtools"><button class="fbi-gallery-iconbtn fav '+(fav?'active':'')+'" data-fav="'+esc(f.id)+'" aria-label="Favorite">♡</button><button class="fbi-gallery-iconbtn" data-dl="'+esc(f.id)+'" aria-label="Download">↓</button></div></div>'+
+            '<div class="fbi-gallery-overlay"><div class="fbi-gallery-filetitle">'+esc(f.original_name)+'</div><div class="fbi-gallery-cardtools"><button class="fbi-gallery-iconbtn fav '+(fav?'active':'')+'" data-fav="'+esc(f.id)+'" aria-label="Favorite">'+adminIcon('heart',fav)+'</button><button class="fbi-gallery-iconbtn" data-dl="'+esc(f.id)+'" aria-label="Download">'+adminIcon('download')+'</button></div></div>'+
           '</div>';
       return '<article class="fbi-gallery-card '+(fav?'fbi-gallery-selected':'')+'" data-id="'+esc(f.id)+'" tabindex="0">'+visual+'</article>';
     }).join('');
@@ -3434,21 +3477,61 @@ async function clientView(token){
     const bg=document.querySelector('.fbi-gallery-hero-bg');
     if(bg)bg.classList.add('is-loading');
     if(!(await showCover(hero))&&bg){bg.classList.remove('is-loading');bg.classList.add('is-ready')}
-    // Rotate when the client returns to the top after browsing the gallery.
+    // The cover plays as a slideshow (cross-fade with a slow zoom) while it is
+    // on screen, with a row of dots showing where it is.
     const heroEl=document.querySelector('.fbi-gallery-hero');
-    if(heroEl&&'IntersectionObserver' in window&&coverQueue.length>1){
-      let leftHero=false;
-      new IntersectionObserver(function(entries){
-        entries.forEach(function(e){
-          if(!e.isIntersecting||e.intersectionRatio<.15){leftHero=true;return}
-          if(leftHero&&e.intersectionRatio>.35){leftHero=false;nextCover()}
-        });
-      },{threshold:[0,.15,.35]}).observe(heroEl);
+    if(heroEl&&coverQueue.length>1){
+      const dots=document.createElement('div');dots.className='fbi-hero-dots';
+      dots.innerHTML=coverQueue.map(function(_,i){return '<button type="button" aria-label="Show cover photo '+(i+1)+'"><i></i></button>'}).join('');
+      heroEl.appendChild(dots);
+      const syncDots=function(){dots.querySelectorAll('button').forEach(function(b,i){b.classList.toggle('on',i===coverPos)})};
+      syncDots();
+      let heroVisible=true,slideTimer=0;
+      const SLIDE_MS=6500;
+      const reduced=window.matchMedia&&window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      const plan=function(){clearTimeout(slideTimer);if(reduced||!heroVisible||document.hidden)return;slideTimer=setTimeout(async function(){await nextCover();syncDots();plan()},SLIDE_MS)};
+      dots.querySelectorAll('button').forEach(function(b,i){b.onclick=async function(){if(coverBusy||i===coverPos)return;clearTimeout(slideTimer);coverBusy=true;coverPos=i;syncDots();await showCover(coverQueue[i]);coverBusy=false;plan()}});
+      if('IntersectionObserver' in window)new IntersectionObserver(function(entries){entries.forEach(function(e){heroVisible=e.isIntersecting&&e.intersectionRatio>.2;plan()})},{threshold:[0,.2,.5]}).observe(heroEl);
+      document.addEventListener('visibilitychange',plan);
+      plan();
     }
+  }
+
+  // ---- Highlights photobook ----
+  // Photos the creative starred in the portal, in gallery order. With fewer
+  // than six stars it tops up with photos spread evenly across the event.
+  function mountPhotoBook(){
+    const host=document.querySelector('#galleryBook');
+    if(!host||!window.FBIPhotoBook)return;
+    const pics=images.filter(function(f){return !/\.(cr2|cr3|crw|nef|nrw|arw|srf|sr2|raf|rw2|orf|pef|rwl|dng|dcr|kdc|mrw|3fr|x3f|erf|mef|mos|psd)$/i.test(f.original_name||'')});
+    if(pics.length<4){host.remove();return}
+    let picked=pics.filter(function(f){return f.highlight===true}).slice(0,40);
+    if(picked.length<6){
+      const want=Math.min(pics.length,16),have=new Set(picked.map(function(f){return f.id}));
+      for(let i=0;i<want&&picked.length<want;i++){const f=pics[Math.floor(i*pics.length/want)];if(!have.has(f.id)){have.add(f.id);picked.push(f)}}
+      picked.sort(function(a,b){return pics.indexOf(a)-pics.indexOf(b)});
+    }
+    window.FBIPhotoBook.mount(host,{
+      photos:picked.map(function(f){return {id:f.id,src:'/api/public/preview/'+encodeURIComponent(f.id)+'?token='+encodeURIComponent(token)+'&w=1200&h=1200'}}),
+      title:d.project?.name||'Your Gallery',
+      studio:d.settings?.business_name||'Film Beyond Imagination',
+      logo:galleryLogo,
+      onOpen:function(i){
+        window.__fbiPreviewFiles=picked.slice();
+        openLocalLightbox(i);
+      }
+    });
+  }
+  function loadPhotoBook(){
+    if(window.FBIPhotoBook)return mountPhotoBook();
+    const s=document.createElement('script');s.src='/gallery-book.js?v=1';s.defer=true;s.onload=mountPhotoBook;
+    s.onerror=function(){const h=document.querySelector('#galleryBook');if(h)h.remove()};
+    document.head.appendChild(s);
   }
 
   updateFavoritesUi();renderGrid();
   selectBestCover();
+  loadPhotoBook();
  }catch(e){
   document.body.innerHTML='<div class="client"><div class="clientwrap"><div class="ctop"><img src="'+galleryLogo+'"><h1>Delivery unavailable</h1><p>'+esc(e.message)+'</p></div></div></div>';
  }
