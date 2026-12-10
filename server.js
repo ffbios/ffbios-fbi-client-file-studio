@@ -6958,7 +6958,7 @@ app.get("/api/public/file/:id",async(req,res)=>{
 // gallery's JavaScript; they read Open Graph tags from the raw HTML and fetch
 // og:image. So /share/:token gets per-delivery meta tags injected server side
 // and /share/:token/preview.jpg serves a 1200x630 card built from the gallery.
-const SHARE_OG_W=1200,SHARE_OG_H=630,SHARE_OG_VERSION="v2-book";
+const SHARE_OG_W=1200,SHARE_OG_H=630,SHARE_OG_VERSION="v3-cine";
 let shareIndexCache={mtime:0,html:""};
 async function shareIndexHtml(){
   const file=path.join(ROOT,"index.html");
@@ -7093,7 +7093,7 @@ async function buildSharePreviewBook(info){
   layers.push({input:Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="'+W+'" height="'+H+'">'+
     '<defs><linearGradient id="g" x1="0" x2="1"><stop offset="0" stop-color="#000" stop-opacity="0"/><stop offset=".5" stop-color="#000" stop-opacity=".28"/><stop offset="1" stop-color="#000" stop-opacity="0"/></linearGradient></defs>'+
     '<rect x="'+(bx+pw-34)+'" y="'+by+'" width="68" height="'+ph+'" fill="url(#g)"/>'+
-    '<text x="'+W/2+'" y="'+(by+ph+64)+'" text-anchor="middle" font-family="DejaVu Serif,Georgia,serif" font-size="40" fill="#ffffff">'+escapeSvgText(title)+'</text>'+
+    '<text x="'+W/2+'" y="'+(by+ph+64)+'" text-anchor="middle" font-family="DejaVu Sans,Arial,sans-serif" font-size="40" font-weight="700" letter-spacing="1" fill="#ffffff">'+escapeSvgText(title)+'</text>'+
     '<text x="'+W/2+'" y="'+(by+ph+100)+'" text-anchor="middle" font-family="DejaVu Sans,Arial,sans-serif" font-size="17" font-weight="700" letter-spacing="4" fill="'+accent+'">'+escapeSvgText(["HIGHLIGHTS",what,studio.toUpperCase()].filter(Boolean).join("  ·  "))+'</text>'+
     '</svg>'),left:0,top:0});
   return sharp(bg).composite(layers).jpeg({quality:84,mozjpeg:true}).toBuffer();
