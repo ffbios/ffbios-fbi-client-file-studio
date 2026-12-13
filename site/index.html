@@ -1074,8 +1074,16 @@ function adminIcon(name,filled){return '<svg viewBox="0 0 24 24" width="17" heig
 
 let uploadQueue=[];
 let uploadTicker=null;
-const PART_CONCURRENCY=4;
-const FILE_CONCURRENCY=4;
+// At most FILE_CONCURRENCY*PART_CONCURRENCY (4) sections are in flight at once.
+// Browsers open only 6 connections per host; with more requests than that, the
+// extra ones sat queued with no progress, the stall watchdog killed them after
+// two minutes and every 32 MB section restarted from zero, over and over.
+const PART_CONCURRENCY=2;
+const FILE_CONCURRENCY=2;
+const UPLOAD_AUTO_RETRY_MS=20000;
+// The fallback sends a section through our server; give it time for a slow line
+// (at least ~48 KB/s) instead of a fixed two minutes that 32 MB rarely fits in.
+function fallbackTimeoutMs(bytes){return Math.min(14*60000,Math.max(120000,Math.ceil(bytes/(48*1024))*1000))}
 const MIN_PART_SIZE=32*1024*1024;
 const MAX_HASH_BEFORE_UPLOAD=100*1000*1000;
 const MAX_PARTS=10000;
@@ -1230,7 +1238,8 @@ function xhrPut(url,blob,headers,item,onProgress){
       // A transfer that stops making progress for two full minutes is retried.
       // Progressing uploads are never interrupted by this watchdog.
       if(!settled&&Date.now()-lastProgressAt>UPLOAD_PART_STALL_MS){
-        finish(false,new Error("Upload part stalled; reconnecting…"));
+        const stallErr=new Error("Upload part stalled; reconnecting…");stallErr.stalled=true;
+        finish(false,stallErr);
         try{x.abort()}catch{}
       }
     },10000);
@@ -1240,7 +1249,7 @@ function xhrPut(url,blob,headers,item,onProgress){
 async function fallbackUploadPart(item,partNumber,blob){
   const d=await api("/api/uploads/"+encodeURIComponent(item.sessionId)+"/part-fallback?partNumber="+encodeURIComponent(partNumber),{
     method:"POST",headers:{"Content-Type":"application/octet-stream","X-FBI-Part-Number":String(partNumber)},
-    body:blob,timeoutMs:120000
+    body:blob,timeoutMs:fallbackTimeoutMs(blob.size)
   });
   if(!d||!d.ok)throw new Error(d&&d.error||"Fallback part upload failed.");
   return {etag:String(d.etag||"")};
@@ -1383,12 +1392,16 @@ async function uploadMultipart(item,session){
             return {etag:String(stored.etag)};
           }
         }catch(_stateErr){}
-        try{
-          setPartLoaded(partNumber,0);
-          var recovered=await fallbackUploadPart(item,partNumber,blob);
-          setPartLoaded(partNumber,expectedBytes);
-          return recovered;
-        }catch(_fallbackErr){}
+        // The server fallback is for when the browser cannot reach storage
+        // directly. After a stall it would only compete for the same slow line.
+        if(!(e&&e.stalled)){
+          try{
+            setPartLoaded(partNumber,0);
+            var recovered=await fallbackUploadPart(item,partNumber,blob);
+            setPartLoaded(partNumber,expectedBytes);
+            return recovered;
+          }catch(_fallbackErr){}
+        }
         if(attempt>=12)throw e;
         var fresh=await retry(function(){return getPartUrls(item.sessionId,[{partNumber:partNumber,checksum:""}])},6);
         signed=(fresh||[]).find(function(x){return Number(x.partNumber)===partNumber});
@@ -1496,7 +1509,18 @@ async function uploadOne(item){
       toast("Cloud upload session was lost. Reconnecting and resuming safely…");
       return uploadOne(item);
     }
-    item.status="error";item.error=e.message||"Upload failed";renderUploadQueue();toast(item.error);
+    var st=e&&(e.status||e.httpStatus);
+    if(st===400||st===401||st===402||st===403||st===404){
+      item.status="error";item.error=e.message||"Upload failed";renderUploadQueue();toast(item.error);return;
+    }
+    // Network trouble is temporary: try the file again shortly. The server
+    // resumes the same upload, so sections already stored are not sent again.
+    item.retries=(item.retries||0)+1;
+    item.status="error";item.error=(e.message||"Upload failed")+" — retrying shortly";renderUploadQueue();
+    setTimeout(function(){
+      if(item.status!=="error"||item.paused)return;
+      item.sessionId=null;item.mode=null;item.error="";item.status="queued";pumpUploads();
+    },Math.min(5*60000,UPLOAD_AUTO_RETRY_MS*Math.pow(2,Math.min(4,item.retries-1))));
   }
 }
 async function pumpUploads(){
