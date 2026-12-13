@@ -844,7 +844,17 @@ async function api(url,opt={}){
     clearTimeout(timeoutId);
   }
 }
-const PART_SIZE=32*1024*1024,PART_CONCURRENCY=4,FILE_CONCURRENCY=4,MAX_HASH_BEFORE_UPLOAD=100*1000*1000,MAX_PARTS=10000,UPLOAD_PART_STALL_MS=2*60*1000;
+// At most FILE_CONCURRENCY*PART_CONCURRENCY (4) sections are in flight at once.
+// Browsers open only 6 connections per host; with more requests than that, the
+// extra ones sat queued with no progress, the stall guard killed them after two
+// minutes and every 32 MB section restarted from zero, over and over.
+const PART_SIZE=32*1024*1024,PART_CONCURRENCY=2,FILE_CONCURRENCY=2,MAX_HASH_BEFORE_UPLOAD=100*1000*1000,MAX_PARTS=10000,UPLOAD_PART_STALL_MS=2*60*1000;
+// A file that fails is retried on its own (it resumes from the sections already
+// stored) instead of stopping on an error.
+const UPLOAD_AUTO_RETRY_MS=20000;
+// The fallback sends a section through our server; give it time for a slow line
+// (at least ~48 KB/s) instead of a fixed two minutes that 32 MB rarely fits in.
+function fallbackTimeoutMs(bytes){return Math.min(14*60000,Math.max(120000,Math.ceil(bytes/(48*1024))*1000))}
 
 function setAuthMode(mode){
   authMode=mode==="login"?"login":"signup";
@@ -1830,7 +1840,7 @@ function put(url,blob,item,onProgress,headers={}){
     x.onload=()=>{if(x.status>=200&&x.status<300)finish(true,x.getResponseHeader("ETag")||"");else{const e=new Error("Upload HTTP "+x.status);e.httpStatus=x.status;finish(false,e)}};
     x.onerror=()=>finish(false,new Error("Network error during upload"));
     x.onabort=()=>finish(false,new Error("Upload paused"));
-    const guard=setInterval(()=>{if(!settled&&Date.now()-lastProgressAt>UPLOAD_PART_STALL_MS){const e=new Error("Upload part stalled; reconnecting…");finish(false,e);try{x.abort()}catch{}}},10000);
+    const guard=setInterval(()=>{if(!settled&&Date.now()-lastProgressAt>UPLOAD_PART_STALL_MS){const e=new Error("Upload part stalled; reconnecting…");e.stalled=true;finish(false,e);try{x.abort()}catch{}}},10000);
     x.addEventListener("loadend",()=>clearInterval(guard),{once:true});
     x.send(blob);
   });
@@ -1838,7 +1848,7 @@ function put(url,blob,item,onProgress,headers={}){
 async function fallbackPortalPart(item,pn,blob){
   const d=await api("/api/portal/uploads/"+encodeURIComponent(item.sessionId)+"/part-fallback?partNumber="+encodeURIComponent(pn),{
     method:"POST",headers:{"Content-Type":"application/octet-stream","X-FBI-Part-Number":String(pn)},
-    body:blob,timeoutMs:120000
+    body:blob,timeoutMs:fallbackTimeoutMs(blob.size)
   });
   if(!d||!d.ok)throw new Error(d&&d.error||"Fallback part upload failed.");
   return String(d.etag||"");
@@ -1924,12 +1934,18 @@ async function portalUploadOne(item,recoveryAttempts=0){
               return String(stored.etag);
             }
           }catch(_stateErr){}
-          try{
-            setLoaded(pn,0);
-            const etag=await fallbackPortalPart(item,pn,blob);
-            setLoaded(pn,blob.size);
-            return etag;
-          }catch(_fallbackErr){}
+          // The server fallback is for when the browser cannot reach storage
+          // directly (network or HTTP error). A stall means the line is slow or
+          // dropped; sending the same section again through the server would
+          // just compete for the same bandwidth, so retry the direct path.
+          if(!(e&&e.stalled)){
+            try{
+              setLoaded(pn,0);
+              const etag=await fallbackPortalPart(item,pn,blob);
+              setLoaded(pn,blob.size);
+              return etag;
+            }catch(_fallbackErr){}
+          }
           if(attempt>=12)throw e;
           const fresh=await retry(()=>portalPartUrls(item.sessionId,[{partNumber:pn}]),6);
           signed=(fresh||[]).find(x=>Number(x.partNumber)===pn);
@@ -1959,7 +1975,19 @@ async function portalUploadOne(item,recoveryAttempts=0){
       item.sessionId=null;item.mode=null;item.status="queued";item.loaded=0;item.partLoaded=new Map();scheduleRender();
       return portalUploadOne(item,recoveryAttempts+1);
     }
-    item.status="error: "+(err.message||"Upload failed");scheduleRender();console.error("Portal upload failed:",err);
+    console.error("Portal upload failed:",err);
+    if(item.status==="cancelled")return;
+    if(err&&(err.status===401||err.status===402||err.status===403||err.status===404||err.status===400)){
+      item.status="error: "+(err.message||"Upload failed");scheduleRender();return;
+    }
+    // Network trouble is temporary: try the file again shortly. The server
+    // resumes the same upload, so sections already stored are not sent again.
+    item.retries=(item.retries||0)+1;
+    item.status="error: "+(err.message||"Upload failed")+" — retrying shortly";scheduleRender();
+    setTimeout(()=>{
+      if(!String(item.status||"").startsWith("error:"))return;
+      item.sessionId=null;item.mode=null;item.status="queued";scheduleRender();pump();
+    },Math.min(5*60000,UPLOAD_AUTO_RETRY_MS*Math.pow(2,Math.min(4,item.retries-1))));
   }
 }
 function queueFiles(list){
