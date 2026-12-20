@@ -874,6 +874,13 @@ async function initDb(){
     CREATE INDEX IF NOT EXISTS idx_files_fingerprint ON files(project_id,content_fingerprint,size_bytes);
     CREATE INDEX IF NOT EXISTS idx_files_owner_recent ON files(project_id,created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_files_trash ON files(trashed_at);
+    CREATE TABLE IF NOT EXISTS project_folders(
+      id uuid PRIMARY KEY,
+      project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      path text NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      UNIQUE(project_id,path)
+    );
     CREATE TABLE IF NOT EXISTS project_collaborators(
       id uuid PRIMARY KEY,
       project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -2623,12 +2630,80 @@ app.post("/api/portal/projects",portalUser,async(req,res)=>{
  }catch(e){console.error(e);res.status(500).json({error:"Could not create project."})}
 });
 app.get("/api/portal/projects/:id",portalUser,async(req,res)=>{
- try{const p=await portalProjectAccessible(req.portalUser.id,req.params.id);if(!p)return res.status(404).json({error:"Project not found."});const f=await pool.query("SELECT * FROM files WHERE project_id=$1 AND trashed_at IS NULL ORDER BY created_at DESC",[p.id]);const isOwner=p.owner_id===req.portalUser.id;let teamAccess=false,teamOwner=null;if(!isOwner){teamAccess=!!(await portalProjectWritable(req.portalUser.id,p.id));if(teamAccess)teamOwner=(await pool.query("SELECT full_name,email FROM users WHERE id=$1",[p.owner_id])).rows[0]||null;}res.json({project:p,files:f.rows,read_only:!isOwner&&!teamAccess,can_manage:isOwner,team_access:teamAccess,team_owner:teamOwner?{name:teamOwner.full_name||"",email:teamOwner.email||""}:null});}
+ try{const p=await portalProjectAccessible(req.portalUser.id,req.params.id);if(!p)return res.status(404).json({error:"Project not found."});const f=await pool.query("SELECT * FROM files WHERE project_id=$1 AND trashed_at IS NULL ORDER BY created_at DESC",[p.id]);const folders=(await pool.query("SELECT path FROM project_folders WHERE project_id=$1 ORDER BY path",[p.id])).rows.map(x=>x.path);const isOwner=p.owner_id===req.portalUser.id;let teamAccess=false,teamOwner=null;if(!isOwner){teamAccess=!!(await portalProjectWritable(req.portalUser.id,p.id));if(teamAccess)teamOwner=(await pool.query("SELECT full_name,email FROM users WHERE id=$1",[p.owner_id])).rows[0]||null;}res.json({project:p,files:f.rows,folders,read_only:!isOwner&&!teamAccess,can_manage:isOwner,team_access:teamAccess,team_owner:teamOwner?{name:teamOwner.full_name||"",email:teamOwner.email||""}:null});}
  catch(e){console.error(e);res.status(500).json({error:"Could not load project."})}
 });
 app.patch("/api/portal/projects/:id",portalUser,async(req,res)=>{
  try{const p=await portalProjectOwned(req.portalUser.id,req.params.id);if(!p)return res.status(404).json({error:"Project not found."});const fields=[],values=[];let n=1;for(const k of ["name","client_name","client_email","note","expires_at","shared","archived"])if(Object.prototype.hasOwnProperty.call(req.body,k)){fields.push(k+"=$"+n++);values.push(k==="shared"||k==="archived"?Boolean(req.body[k]):req.body[k]===null?null:String(req.body[k]).trim())}if(!fields.length)return res.status(400).json({error:"Nothing to update."});fields.push("updated_at=now()");values.push(p.id,req.portalUser.id);const r=await pool.query("UPDATE projects SET "+fields.join(",")+" WHERE id=$"+n+" AND owner_id=$"+(n+1)+" RETURNING *",values);if(!r.rowCount)return res.status(404).json({error:"Project not found."});res.json({project:r.rows[0]});}
  catch(e){console.error(e);res.status(500).json({error:"Could not update project."})}
+});
+// ---- Folders inside a project (Drive-style) ----
+// A file's folder is its relative_path minus the file name, so any folder
+// that holds files exists by itself; project_folders keeps folders made with
+// "New folder" (which may still be empty). Storage keys never change, so
+// renaming or moving only rewrites relative_path.
+function safeFolderPath(raw){
+  const parts=String(raw||"").replace(/\\/g,"/").split("/").map(x=>x.trim()).filter(x=>x&&x!=="."&&x!=="..").map(x=>x.replace(/[<>:"|?*\\\u0000-\u001F]/g,"_").slice(0,120)).filter(Boolean);
+  return parts.slice(0,20).join("/");
+}
+function folderOfPath(rel){const s=String(rel||"");const i=s.lastIndexOf("/");return i>0?s.slice(0,i):"";}
+async function folderExists(projectId,folder){
+  if(!folder)return true;
+  const r=await pool.query("SELECT 1 FROM project_folders WHERE project_id=$1 AND (path=$2 OR left(path,length($2)+1)=$2||'/') UNION ALL SELECT 1 FROM files WHERE project_id=$1 AND trashed_at IS NULL AND left(relative_path,length($2)+1)=$2||'/' LIMIT 1",[projectId,folder]);
+  return r.rowCount>0;
+}
+app.post("/api/portal/projects/:id/folders",portalUser,async(req,res)=>{
+ try{
+  const p=await portalProjectWritable(req.portalUser.id,req.params.id);if(!p)return res.status(404).json({error:"Project not found."});
+  const parent=safeFolderPath(req.body?.parent),name=safeFolderPath(String(req.body?.name||"").replace(/[\\/]/g," "));
+  if(!name)return res.status(400).json({error:"Give the folder a name."});
+  const full=parent?parent+"/"+name:name;
+  if(await folderExists(p.id,full))return res.status(409).json({error:"A folder with that name already exists here."});
+  await pool.query("INSERT INTO project_folders(id,project_id,path) VALUES($1,$2,$3) ON CONFLICT(project_id,path) DO NOTHING",[uid(),p.id,full]);
+  await pool.query("UPDATE projects SET updated_at=now() WHERE id=$1",[p.id]);
+  res.json({ok:true,path:full});
+ }catch(e){console.error(e);res.status(500).json({error:"Could not create the folder."})}
+});
+app.patch("/api/portal/projects/:id/folders",portalUser,async(req,res)=>{
+ let client=null;
+ try{
+  const p=await portalProjectWritable(req.portalUser.id,req.params.id);if(!p)return res.status(404).json({error:"Project not found."});
+  const from=safeFolderPath(req.body?.path);if(!from)return res.status(400).json({error:"Choose a folder to rename."});
+  const name=safeFolderPath(String(req.body?.name||"").replace(/[\\/]/g," "));if(!name)return res.status(400).json({error:"Give the folder a name."});
+  const parent=folderOfPath(from),to=parent?parent+"/"+name:name;
+  if(to===from)return res.json({ok:true,path:to});
+  if(!(await folderExists(p.id,from)))return res.status(404).json({error:"Folder not found."});
+  if(await folderExists(p.id,to))return res.status(409).json({error:"A folder with that name already exists here."});
+  client=await pool.connect();
+  await client.query("BEGIN");
+  // Trashed files move too, so restoring one puts it back in the renamed folder.
+  await client.query("UPDATE files SET relative_path=$3||substr(relative_path,length($2)+1) WHERE project_id=$1 AND left(relative_path,length($2)+1)=$2||'/'",[p.id,from,to]);
+  await client.query("UPDATE project_folders SET path=$3||substr(path,length($2)+1) WHERE project_id=$1 AND (path=$2 OR left(path,length($2)+1)=$2||'/')",[p.id,from,to]);
+  await client.query("UPDATE projects SET updated_at=now() WHERE id=$1",[p.id]);
+  await client.query("COMMIT");
+  res.json({ok:true,path:to});
+ }catch(e){if(client)await client.query("ROLLBACK").catch(()=>{});console.error(e);res.status(500).json({error:"Could not rename the folder."})}
+ finally{if(client)client.release()}
+});
+app.delete("/api/portal/projects/:id/folders",portalUser,async(req,res)=>{
+ try{
+  const p=await portalProjectOwned(req.portalUser.id,req.params.id);if(!p)return res.status(404).json({error:"Project not found."});
+  const folder=safeFolderPath(req.body?.path||req.query.path);if(!folder)return res.status(400).json({error:"Choose a folder to delete."});
+  const r=await pool.query("UPDATE files SET trashed_at=now() WHERE project_id=$1 AND trashed_at IS NULL AND left(relative_path,length($2)+1)=$2||'/'",[p.id,folder]);
+  await pool.query("DELETE FROM project_folders WHERE project_id=$1 AND (path=$2 OR left(path,length($2)+1)=$2||'/')",[p.id,folder]);
+  res.json({ok:true,trashed:r.rowCount});
+ }catch(e){console.error(e);res.status(500).json({error:"Could not delete the folder."})}
+});
+app.post("/api/portal/projects/:id/move",portalUser,async(req,res)=>{
+ try{
+  const p=await portalProjectWritable(req.portalUser.id,req.params.id);if(!p)return res.status(404).json({error:"Project not found."});
+  const ids=Array.isArray(req.body?.file_ids)?[...new Set(req.body.file_ids.map(String))].slice(0,5000):[];
+  if(!ids.length)return res.status(400).json({error:"Choose at least one file."});
+  const folder=safeFolderPath(req.body?.folder);
+  if(folder)await pool.query("INSERT INTO project_folders(id,project_id,path) VALUES($1,$2,$3) ON CONFLICT(project_id,path) DO NOTHING",[uid(),p.id,folder]);
+  const r=await pool.query("UPDATE files SET relative_path=CASE WHEN $3::text='' THEN original_name ELSE $3::text||'/'||original_name END WHERE project_id=$1 AND id::text = ANY($2::text[])",[p.id,ids,folder]);
+  res.json({ok:true,moved:r.rowCount,folder});
+ }catch(e){console.error(e);res.status(500).json({error:"Could not move the files."})}
 });
 app.get("/api/portal/projects/:id/selections",portalUser,async(req,res)=>{
  try{
@@ -5833,7 +5908,8 @@ app.post("/api/portal/uploads/init",portalUser,async(req,res)=>{
   // Sample-based large-file identity is only for resumable session binding,
   // not strong enough for duplicate detection.
   if(fingerprint && fingerprintType==="full"){
-   const dup=await pool.query("SELECT * FROM files WHERE project_id=$1 AND content_fingerprint=$2 AND size_bytes=$3 LIMIT 1",[projectId,fingerprint,size]);
+   // Same content in another folder is a separate copy, so only skip it when it is already in this folder.
+   const dup=await pool.query("SELECT * FROM files WHERE project_id=$1 AND content_fingerprint=$2 AND size_bytes=$3 AND relative_path=$4 AND trashed_at IS NULL LIMIT 1",[projectId,fingerprint,size,relativePath]);
    if(dup.rowCount)return res.json({uploadId:null,deduplicated:true,mode:"deduplicated",size:size,file:dup.rows[0]});
   }
   const existing=await pool.query("SELECT * FROM upload_sessions WHERE project_id=$1 AND original_name=$2 AND relative_path=$3 AND size_bytes=$4 AND status='active' AND content_fingerprint=$5 ORDER BY created_at DESC LIMIT 1",[projectId,originalName,relativePath,size,fingerprint||""]);
@@ -6103,8 +6179,8 @@ app.post("/api/uploads/init",admin,async(req,res)=>{
     // session binding but not strong enough to claim a file is a duplicate.
     if(fingerprint && fingerprintType==="full"){
       var dup=await pool.query(
-        "SELECT * FROM files WHERE project_id=$1 AND content_fingerprint=$2 AND size_bytes=$3 ORDER BY created_at DESC LIMIT 1",
-        [projectId,fingerprint,size]
+        "SELECT * FROM files WHERE project_id=$1 AND content_fingerprint=$2 AND size_bytes=$3 AND relative_path=$4 AND trashed_at IS NULL ORDER BY created_at DESC LIMIT 1",
+        [projectId,fingerprint,size,relativePath]
       );
       if(dup.rowCount){
         return res.json({uploadId:null,deduplicated:true,resumed:false,mode:"deduplicated",size:size,file:dup.rows[0]});
@@ -6639,13 +6715,14 @@ app.get("/api/public/share/:token",async(req,res)=>{
   if(!validShareSession(req,req.params.token))return res.status(401).json({error:"Client email required.",code:"CLIENT_EMAIL_REQUIRED"});
   // Trashed files never reach the client; starred files become the gallery's highlights.
   const f=await pool.query("SELECT id,original_name,relative_path,mime_type,size_bytes,created_at,COALESCE(favorite,false) AS highlight FROM files WHERE project_id=$1 AND trashed_at IS NULL ORDER BY relative_path ASC,created_at DESC",[p.id]);
+  const shareFolders=(await pool.query("SELECT path FROM project_folders WHERE project_id=$1 ORDER BY path",[p.id])).rows.map(x=>x.path);
   const base=`${req.protocol}://${req.get("host")}`;
   const settings=await loadSettings();
   const creative=await creativeBrandingForProject(p.id);
   res.set("Cache-Control","no-store, no-cache, must-revalidate, proxy-revalidate");
   res.set("Pragma","no-cache");
   res.set("Expires","0");
-  res.json({project:p,settings:{portal_title:creative.portal_title||settings.portal_title,allow_client_preview:creative.preferences?.allow_client_preview!==false,show_file_size:creative.preferences?.show_file_size!==false,business_name:creative.business_name,accent_color:creative.accent_color,branding_logo_url:creative.logo_key?"/api/public/share/"+encodeURIComponent(req.params.token)+"/branding/logo":"",watermark_enabled:creative.watermark_enabled},files:f.rows.map(x=>({...x,download_url:`${base}/api/public/file/${x.id}?token=${encodeURIComponent(req.params.token)}`}))});
+  res.json({project:p,settings:{portal_title:creative.portal_title||settings.portal_title,allow_client_preview:creative.preferences?.allow_client_preview!==false,show_file_size:creative.preferences?.show_file_size!==false,business_name:creative.business_name,accent_color:creative.accent_color,branding_logo_url:creative.logo_key?"/api/public/share/"+encodeURIComponent(req.params.token)+"/branding/logo":"",watermark_enabled:creative.watermark_enabled},folders:shareFolders,files:f.rows.map(x=>({...x,download_url:`${base}/api/public/file/${x.id}?token=${encodeURIComponent(req.params.token)}`}))});
  }catch(e){console.error(e);res.status(500).json({error:"Could not load delivery"})}
 });
 
