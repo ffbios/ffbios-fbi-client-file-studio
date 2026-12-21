@@ -543,6 +543,27 @@
 @media(max-width:560px){.fbi-gallery-title{font-size:40px}.fbi-gallery-subtitle{font-size:15px}.fbi-gallery-statline{gap:8px}.fbi-gallery-statline span{font-size:13px}.fbi-gallery-topbtn{font-size:13px;padding:10px 14px}.fbi-gallery-card{border-radius:10px;margin-bottom:8px}.fbi-gallery-guide{font-size:13px;gap:8px 16px}.fbi-gallery-guide button{margin-left:0}.fbi-lightbox-title{max-width:40vw}.fbi-lightbox-btn{padding:9px 12px;font-size:13px}.fbi-gallery-totop{bottom:84px}}
 @media(max-width:560px){.fbi-gallery-scrollcue{display:none}}
 @media(min-width:1251px){.fbi-gallery-grid.few{column-count:3}}
+/* Folders in the client gallery */
+.fbi-gfolders{margin:0 0 22px;scroll-margin-top:80px}
+.fbi-gfolders-bar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:0 0 16px;padding:10px 12px;border:1px solid rgba(212,175,55,.18);border-radius:14px;background:rgba(255,255,255,.02)}
+.fbi-gcrumbs{display:flex;align-items:center;flex-wrap:wrap;gap:4px;flex:1;min-width:0;font-size:14px;letter-spacing:.02em}
+.fbi-gcrumbs button{border:0;background:none;color:#a8a294;font:inherit;padding:5px 7px;border-radius:8px;cursor:pointer}
+.fbi-gcrumbs button:hover{color:#f4f3ef;background:rgba(212,175,55,.1)}
+.fbi-gcrumbs .here{color:#f4f3ef;font-weight:700;padding:5px 7px}
+.fbi-gcrumbs .sep{color:#5d584c}
+.fbi-gfolders-dl{border:1px solid rgba(212,175,55,.5);background:rgba(212,175,55,.1);color:#f1d27a;border-radius:999px;padding:9px 16px;font-family:inherit;font-size:12px;font-weight:700;line-height:1;letter-spacing:.06em;cursor:pointer}
+.fbi-gfolders-dl:hover{background:rgba(212,175,55,.2)}
+.fbi-gfolders-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:14px}
+.fbi-gfolder{display:flex;flex-direction:column;padding:0;border:1px solid rgba(255,255,255,.08);border-radius:16px;overflow:hidden;background:#131315;color:#f4f3ef;text-align:left;cursor:pointer;font:inherit;transition:transform .25s ease,border-color .25s ease}
+.fbi-gfolder:hover,.fbi-gfolder:focus-visible{transform:translateY(-3px);border-color:rgba(212,175,55,.55);outline:none}
+.fbi-gfolder-cover{position:relative;display:block;aspect-ratio:16/10;background:linear-gradient(160deg,#1d1a12,#0d0c09);overflow:hidden}
+.fbi-gfolder-cover img{width:100%;height:100%;object-fit:cover;display:block;opacity:.75;transition:transform .6s ease,opacity .3s ease}
+.fbi-gfolder:hover .fbi-gfolder-cover img{transform:scale(1.05);opacity:.9}
+.fbi-gfolder-icon{position:absolute;left:12px;bottom:10px;color:#d4af37;filter:drop-shadow(0 4px 10px rgba(0,0,0,.6))}
+.fbi-gfolder-text{display:flex;flex-direction:column;gap:4px;padding:12px 14px 14px}
+.fbi-gfolder-text b{font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fbi-gfolder-text small{font-size:12px;color:#a8a294}
+@media(max-width:560px){.fbi-gfolders-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.fbi-gfolder-text{padding:9px 10px 11px}.fbi-gfolder-text b{font-size:13px}.fbi-gfolders-dl{width:100%}}
 .fbi-gallery-toplink{display:inline-flex;align-items:center;gap:7px}
 .fbi-gallery-toplink.on{background:#f4f3ef;color:#121212}
 .fbi-gallery-toplink .cnt:empty{display:none}
@@ -2813,6 +2834,7 @@ async function clientView(token){
         '</div>'+
         '<div class="fbi-gallery-intro"><div><span class="fbi-cine-k">The gallery</span><h2>Every scene</h2><p id="galleryMeta">'+files.length+' items</p></div></div>'+
         '<div class="fbi-gallery-guide" id="galleryGuide"><span><i aria-hidden="true">⤢</i>Tap any photo to see it full screen</span><span><i aria-hidden="true">♡</i>Heart the ones you love</span><span><i aria-hidden="true">↓</i>Download one or all</span><button type="button" id="guideClose">Got it</button></div>'+
+        '<div id="galleryFolders" class="fbi-gfolders" hidden></div>'+
         '<div id="galleryGrid" class="fbi-gallery-grid"></div>'+
         '<div id="galleryEmpty" class="fbi-gallery-empty" style="display:none">No media matches this selection.</div>'+
         '<section class="fbi-gallery-end" id="galleryEnd"><p class="k">The end</p><h3>Thank you</h3><dl class="fbi-cine-credits"><dt>Photography</dt><dd>'+esc(d.settings?.business_name||'Film Beyond Imagination')+'</dd><dt>Story</dt><dd>'+esc(d.project?.name||'Your Gallery')+'</dd><dt>Frames</dt><dd>'+[images.length?images.length+' photo'+(images.length===1?'':'s'):'',videos.length?videos.length+' film'+(videos.length===1?'':'s'):''].filter(Boolean).join(' · ')+'</dd></dl><p>Come back any time. Your favourites are saved on this device.</p><div class="fbi-gallery-end-actions"><button type="button" class="primary" id="endSlideshow">Watch as a slideshow</button><button type="button" id="endDownload">Download all</button><button type="button" id="endTop">Back to top</button></div></section>'+
@@ -2826,6 +2848,49 @@ async function clientView(token){
 
   const selectedFilter={value:'all'}, sortBy={value:'natural'}, favoritesOnly={value:false};
   let visible=[],currentLightIndex=0,slideshowTimer=null;
+  // ---- Folders (same structure the photographer uploaded) ----
+  // A file's folder is its relative_path without the file name; empty folders
+  // made in the portal come in d.folders. Galleries with no folders look
+  // exactly as before.
+  function gFolderOf(rel){rel=String(rel||'');const i=rel.lastIndexOf('/');return i>0?rel.slice(0,i):''}
+  function gLeaf(p){p=String(p||'');return p.slice(p.lastIndexOf('/')+1)}
+  const gFolderSet=(function(){
+    const set=new Set();
+    const add=function(p){const parts=String(p||'').split('/').filter(Boolean);for(let i=1;i<=parts.length;i++)set.add(parts.slice(0,i).join('/'))};
+    (d.folders||[]).forEach(add);files.forEach(function(f){add(gFolderOf(f.relative_path))});
+    return set;
+  })();
+  const hasFolders=gFolderSet.size>0;
+  let curFolder='';
+  function gChildFolders(parent){return [...gFolderSet].filter(function(p){return gFolderOf(p)===parent}).sort(function(a,b){return gLeaf(a).localeCompare(gLeaf(b),undefined,{numeric:true,sensitivity:'base'})})}
+  function gFilesUnder(folder){if(!folder)return files.slice();const pre=folder+'/';return files.filter(function(f){return String(f.relative_path||'').startsWith(pre)})}
+  function openGalleryFolder(p){
+    curFolder=p||'';renderGrid();
+    const top=document.querySelector('#galleryFolders');
+    if(top&&top.getBoundingClientRect().top<0)top.scrollIntoView({behavior:'smooth',block:'start'});
+  }
+  function renderFolders(){
+    const box=document.querySelector('#galleryFolders');if(!box)return 0;
+    if(!hasFolders||favoritesOnly.value){box.hidden=true;box.innerHTML='';return 0}
+    const subs=gChildFolders(curFolder);
+    const crumbs=[{p:'',label:d.project?.name||'Gallery'}].concat(curFolder?curFolder.split('/').map(function(s,i,a){return {p:a.slice(0,i+1).join('/'),label:s}}):[]);
+    const crumbHtml=curFolder?'<div class="fbi-gfolders-bar"><nav class="fbi-gcrumbs" aria-label="Folder path">'+crumbs.map(function(c,i){const last=i===crumbs.length-1;return (i?'<span class="sep" aria-hidden="true">›</span>':'')+(last?'<span class="here" aria-current="page">'+esc(c.label)+'</span>':'<button type="button" data-gcrumb="'+esc(c.p)+'">'+esc(c.label)+'</button>')}).join('')+'</nav><button type="button" class="fbi-gfolders-dl" id="downloadFolder">Download this folder</button></div>':'';
+    const cards=subs.map(function(p){
+      const inside=gFilesUnder(p),cover=inside.find(function(f){return typeOf(f)==='image'})||inside.find(function(f){return typeOf(f)==='video'});
+      const n=inside.length,s=gChildFolders(p).length;
+      const meta=[s?s+' folder'+(s===1?'':'s'):'',n+' item'+(n===1?'':'s')].filter(Boolean).join(' · ');
+      return '<button type="button" class="fbi-gfolder" data-gfolder="'+esc(p)+'">'+
+        '<span class="fbi-gfolder-cover">'+(cover?'<img src="'+mediaSrc(cover)+'" alt="" loading="lazy" decoding="async">':'')+'<span class="fbi-gfolder-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="30" height="30" fill="currentColor"><path d="M3.5 6.5h6.2l1.8 2h9v9.8a1.7 1.7 0 0 1-1.7 1.7H5.2a1.7 1.7 0 0 1-1.7-1.7V6.5Z"/></svg></span></span>'+
+        '<span class="fbi-gfolder-text"><b>'+esc(gLeaf(p))+'</b><small>'+meta+'</small></span></button>';
+    }).join('');
+    box.innerHTML=crumbHtml+(cards?'<div class="fbi-gfolders-grid">'+cards+'</div>':'');
+    box.hidden=!box.innerHTML;
+    box.querySelectorAll('[data-gfolder]').forEach(function(b){b.onclick=function(){openGalleryFolder(b.dataset.gfolder)}});
+    box.querySelectorAll('[data-gcrumb]').forEach(function(b){b.onclick=function(){openGalleryFolder(b.dataset.gcrumb)}});
+    const dl=box.querySelector('#downloadFolder');
+    if(dl)dl.onclick=function(){startDownload(gFilesUnder(curFolder),gLeaf(curFolder),curFolder)};
+    return subs.length;
+  }
 
   function typeOf(f){
     const m=String(f.mime_type||'').toLowerCase();
@@ -2856,7 +2921,9 @@ async function clientView(token){
   }
   function baseList(){
     let list=files.filter(f=>selectedFilter.value==='all'||typeOf(f)===selectedFilter.value);
+    // Favorites gather hearts from every folder; otherwise show the open folder only.
     if(favoritesOnly.value)list=list.filter(f=>favorites.has(f.id));
+    else if(hasFolders)list=list.filter(f=>gFolderOf(f.relative_path)===curFolder);
     return sortList(list);
   }
   function mediaSrc(f){
@@ -2869,9 +2936,10 @@ async function clientView(token){
   function fileDownload(f){return (f.download_url||('/api/public/file/'+encodeURIComponent(f.id)+'?token='+encodeURIComponent(token)))+'&download=1'}
   function renderGrid(){
     visible=baseList();
+    const folderCount=renderFolders();
     const grid=document.querySelector('#galleryGrid'),empty=document.querySelector('#galleryEmpty');
-    document.querySelector('#galleryMeta').textContent=visible.length+' item'+(visible.length===1?'':'s')+' • '+fmt(visible.reduce((a,f)=>a+Number(f.size_bytes||0),0));
-    if(!visible.length){grid.innerHTML='';empty.style.display='block';return}
+    document.querySelector('#galleryMeta').textContent=(folderCount?folderCount+' folder'+(folderCount===1?'':'s')+' • ':'')+visible.length+' item'+(visible.length===1?'':'s')+' • '+fmt(visible.reduce((a,f)=>a+Number(f.size_bytes||0),0));
+    if(!visible.length){grid.innerHTML='';empty.style.display=folderCount?'none':'block';return}
     grid.classList.toggle('few',visible.length<13);
     empty.style.display='none';
     grid.innerHTML=visible.map(function(f,i){
@@ -3158,8 +3226,18 @@ async function clientView(token){
     if(!(d instanceof Date)||isNaN(d))d=new Date();
     return {t:(d.getHours()<<11)|(d.getMinutes()<<5)|Math.floor(d.getSeconds()/2),dt:((Math.max(1980,d.getFullYear())-1980)<<9)|((d.getMonth()+1)<<5)|d.getDate()};
   }
+  // Path of a file inside the ZIP: its folders (below root) plus its name, so
+  // the client unzips the same folder structure the photographer uploaded.
+  function zipEntryPath(f,name,root){
+    let dir=gFolderOf(f.relative_path);
+    if(root)dir=dir===root?'':dir.startsWith(root+'/')?dir.slice(root.length+1):dir;
+    const clean=function(s){return String(s||'').replace(/[\\:*?"<>|\u0000-\u001F]+/g,'_').replace(/^\.+/,'').trim()};
+    const parts=dir.split('/').map(clean).filter(Boolean);
+    parts.push(String(name||'file').replace(/[\\/]+/g,'_'));
+    return parts.join('/');
+  }
   function uniqueZipName(name,used){
-    name=String(name||'file').replace(/[\\/]+/g,'_').replace(/^\.+/,'')||'file';
+    name=String(name||'file').replace(/\\+/g,'_').replace(/\/{2,}/g,'/').replace(/^[\/.]+/,'')||'file';
     let out=name,n=2;const dot=name.lastIndexOf('.'),stem=dot>0?name.slice(0,dot):name,ext=dot>0?name.slice(dot):'';
     while(used.has(out.toLowerCase())){out=stem+' ('+n+')'+ext;n++}
     used.add(out.toLowerCase());return out;
@@ -3195,7 +3273,7 @@ async function clientView(token){
       }
     };
   }
-  async function downloadZip(list,baseName){
+  async function downloadZip(list,baseName,zipRoot){
     const GB=1024*1024*1024,MB=1024*1024;
     const STREAM_LIMIT=3.5*GB,PART_LIMIT=isMobileDevice?400*MB:1.5*GB,SOLO_LIMIT=isMobileDevice?300*MB:GB;
     const total=list.reduce(function(a,f){return a+Number(f.size_bytes||0)},0);
@@ -3232,7 +3310,7 @@ async function clientView(token){
             if(msg!==lastMsg){lastMsg=msg;galleryToast(msg)}
           });
           let crc=0,size=0;for(const c of chunks){crc=crc32Update(crc,c);size+=c.length}
-          await zip.addFile(uniqueZipName(x.info.name||x.f.original_name,used),chunks,size,crc,x.f.created_at?new Date(x.f.created_at):new Date());
+          await zip.addFile(uniqueZipName(zipEntryPath(x.f,x.info.name||x.f.original_name,zipRoot),used),chunks,size,crc,x.f.created_at?new Date(x.f.created_at):new Date());
         }
         await zip.finish();
         if(writable)await writable.close();
@@ -3248,7 +3326,7 @@ async function clientView(token){
     galleryToast(parts.length>1?'Saved '+parts.length+' ZIP files to your Downloads ✓':'Your ZIP is saved to your Downloads ✓');
   }
   const galleryZipBase=(d.project&&d.project.name)||'Gallery';
-  async function startDownload(list,zipName){
+  async function startDownload(list,zipName,zipRoot){
     if(!list.length)return;
     if(list.length===1){
       galleryToast('Preparing your download…');
@@ -3256,7 +3334,7 @@ async function clientView(token){
       galleryToast('Saved to your Downloads ✓');
       return;
     }
-    await downloadZip(list,zipName||galleryZipBase);
+    await downloadZip(list,zipName||galleryZipBase,zipRoot||'');
   }
   function galleryToast(msg){
     let t=document.querySelector('#galleryToast');
