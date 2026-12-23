@@ -1455,6 +1455,16 @@ async function loadCreativeSettings(userId){
 }
 async function ensureCreativeSettings(userId){await pool.query("INSERT INTO creative_settings(user_id) VALUES($1) ON CONFLICT(user_id) DO NOTHING",[userId]);}
 function settingBool(v){return String(v)==="true";}
+// Sharing a project whose link has run out starts a fresh expiry period.
+// A link that is still valid (or never expires) keeps its current date.
+function renewedShareExpiry(expiresAt,days){
+  if(!expiresAt||new Date(expiresAt).getTime()>=Date.now())return expiresAt||null;
+  return days?new Date(Date.now()+days*86400000):null;
+}
+async function portalShareExpiryDays(userId){
+  const settings=await loadSettings(),creative=await loadCreativeSettings(userId);
+  return settingInt(creative.preferences?.default_expiry_days,settingInt(settings.default_expiry_days,30));
+}
 function settingInt(v,fallback){const n=Number(v);return Number.isFinite(n)?Math.max(0,Math.min(3650,Math.round(n))):fallback;}
 function formatStorageBytes(v){
   var n=Math.max(0,Number(v||0));
@@ -2716,8 +2726,17 @@ app.get("/api/portal/projects/:id/selections",portalUser,async(req,res)=>{
  }catch(e){console.error(e);res.status(500).json({error:"Could not load client picks."})}
 });
 app.post("/api/portal/projects/:id/share",portalUser,async(req,res)=>{
- try{const p=await portalProjectOwned(req.portalUser.id,req.params.id);if(!p)return res.status(404).json({error:"Project not found."});const r=await pool.query("UPDATE projects SET share_token=$1,shared=true,updated_at=now() WHERE id=$2 AND owner_id=$3 RETURNING *",[token(),p.id,req.portalUser.id]);res.json({project:r.rows[0],share_url:(req.protocol+"://"+req.get("host"))+"/share/"+r.rows[0].share_token});}
+ try{const p=await portalProjectOwned(req.portalUser.id,req.params.id);if(!p)return res.status(404).json({error:"Project not found."});const expires=renewedShareExpiry(p.expires_at,await portalShareExpiryDays(req.portalUser.id));const r=await pool.query("UPDATE projects SET share_token=$1,shared=true,expires_at=$4,updated_at=now() WHERE id=$2 AND owner_id=$3 RETURNING *",[token(),p.id,req.portalUser.id,expires]);res.json({project:r.rows[0],share_url:(req.protocol+"://"+req.get("host"))+"/share/"+r.rows[0].share_token});}
  catch(e){console.error(e);res.status(500).json({error:"Could not create client share link."})}
+});
+// Revive an expired link without changing its address, so links already sent work again.
+app.post("/api/portal/projects/:id/renew-link",portalUser,async(req,res)=>{
+ try{
+  const p=await portalProjectOwned(req.portalUser.id,req.params.id);if(!p)return res.status(404).json({error:"Project not found."});
+  const expires=renewedShareExpiry(p.expires_at,await portalShareExpiryDays(req.portalUser.id));
+  const r=await pool.query("UPDATE projects SET expires_at=$1,updated_at=now() WHERE id=$2 AND owner_id=$3 RETURNING *",[expires,p.id,req.portalUser.id]);
+  res.json({project:r.rows[0]});
+ }catch(e){console.error(e);res.status(500).json({error:"Could not renew client share link."})}
 });
 app.get("/api/portal/projects/:id/collaborators",portalUser,async(req,res)=>{
  try{
@@ -3600,9 +3619,22 @@ app.delete("/api/projects/:id",admin,async(req,res)=>{
 
 app.post("/api/projects/:id/regenerate-link",admin,async(req,res)=>{
  try{
-  const r=await pool.query("UPDATE projects SET share_token=$1,shared=true,updated_at=now() WHERE id=$2 RETURNING *",[token(),req.params.id]);if(!r.rowCount)return res.status(404).json({error:"Project not found"});
+  const p=await pool.query("SELECT expires_at FROM projects WHERE id=$1",[req.params.id]);if(!p.rowCount)return res.status(404).json({error:"Project not found"});
+  const settings=await loadSettings();
+  const expires=renewedShareExpiry(p.rows[0].expires_at,settingInt(settings.default_expiry_days,30));
+  const r=await pool.query("UPDATE projects SET share_token=$1,shared=true,expires_at=$3,updated_at=now() WHERE id=$2 RETURNING *",[token(),req.params.id,expires]);if(!r.rowCount)return res.status(404).json({error:"Project not found"});
   res.json({project:r.rows[0]});
  }catch(e){console.error(e);res.status(500).json({error:"Could not create share link"})}
+});
+// Revive an expired link without changing its address, so links already sent work again.
+app.post("/api/projects/:id/renew-link",admin,async(req,res)=>{
+ try{
+  const p=await pool.query("SELECT expires_at FROM projects WHERE id=$1",[req.params.id]);if(!p.rowCount)return res.status(404).json({error:"Project not found"});
+  const settings=await loadSettings();
+  const expires=renewedShareExpiry(p.rows[0].expires_at,settingInt(settings.default_expiry_days,30));
+  const r=await pool.query("UPDATE projects SET expires_at=$1,updated_at=now() WHERE id=$2 RETURNING *",[expires,req.params.id]);if(!r.rowCount)return res.status(404).json({error:"Project not found"});
+  res.json({project:r.rows[0]});
+ }catch(e){console.error(e);res.status(500).json({error:"Could not renew share link"})}
 });
 
 
