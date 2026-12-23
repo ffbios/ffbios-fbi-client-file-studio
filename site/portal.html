@@ -869,6 +869,7 @@ function setAuthMode(mode){
   document.querySelector("#authError").textContent="";
 }
 
+function shareLinkExpired(p){return !!(p&&p.expires_at&&new Date(p.expires_at).getTime()<Date.now())}
 function portalProjectUrl(token){
   return (location.origin||"")+"/share/"+encodeURIComponent(token||"");
 }
@@ -1831,6 +1832,10 @@ document.querySelector("#projectForm").addEventListener("submit",async function(
   }catch(e){document.querySelector("#projectError").textContent=e.message}
 });
 
+document.querySelector("#copyShare").addEventListener("click",async function(){
+  try{await navigator.clipboard.writeText(document.querySelector("#shareUrl").value);toastPortal("Share link copied.")}catch(e){toastPortal(e.message)}
+});
+
 document.querySelector("#shareToggle").addEventListener("click",async function(){
   if(!current||!current.shared)return;
   try{
@@ -1882,6 +1887,12 @@ document.querySelector("#shareBtn").addEventListener("click",async function(){
       toastPortal("Share link created and copied.");
     }else{
       const url=portalProjectUrl(current.share_token);
+      if(shareLinkExpired(current)){
+        const d=await api("/api/portal/projects/"+encodeURIComponent(current.id)+"/renew-link",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"});
+        current={...current,...d.project};
+        toastPortal("This link had expired. It has been renewed and works again.");
+      }
+      document.querySelector("#shareStatus").textContent=current.expires_at?"Send this secure link to your client. It works until "+new Date(current.expires_at).toLocaleDateString()+".":"Send this secure link to your client. It does not expire.";
       await navigator.clipboard.writeText(url);
       document.querySelector("#shareModal").classList.add("show");
       document.querySelector("#shareUrl").value=url;

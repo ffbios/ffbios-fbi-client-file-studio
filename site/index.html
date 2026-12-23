@@ -1035,7 +1035,7 @@ function renderCurrent(){
   document.querySelector('#saveDetails').onclick=saveProject;
   document.querySelector('#regen').onclick=async()=>{const d=await api('/api/projects/'+current.id+'/regenerate-link',{method:'POST'});current={...current,...d.project};renderCurrent();loadProjects();toast('Client link regenerated')};
   document.querySelector('#archiveToggle').onclick=async()=>{const archived=!current.archived;const d=await api('/api/projects/'+current.id,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({archived})});current={...current,...d.project};await loadProjects();renderCurrent();toast(archived?'Project archived':'Project restored')};
-  document.querySelector('#shareNow').onclick=async()=>{if(!current.shared){const d=await api('/api/projects/'+current.id+'/regenerate-link',{method:'POST'});current={...current,...d.project};await loadProjects();renderCurrent();toast('Client sharing enabled')}else{navigator.clipboard.writeText(document.querySelector('#shareNow').dataset.link||location.origin+'/share/'+current.share_token);toast('Client link copied')}};
+  document.querySelector('#shareNow').onclick=async()=>{if(!current.shared){const d=await api('/api/projects/'+current.id+'/regenerate-link',{method:'POST'});current={...current,...d.project};await loadProjects();renderCurrent();toast('Client sharing enabled')}else{let renewed=false;try{renewed=await renewExpiredLink(current)}catch(e){return toast(e.message)}navigator.clipboard.writeText(document.querySelector('#shareNow').dataset.link||location.origin+'/share/'+current.share_token);toast(renewed?'Expired link renewed and copied':'Client link copied')}};
   document.querySelector('#shareNow').dataset.link=share;
   document.querySelector('#shareToggle').onclick=async function(){
     const next=!current.shared;
@@ -1730,7 +1730,7 @@ async function renderDashboardPage(){
     document.querySelector('#dashDownloads').onclick=function(){showView('downloads')};
     document.querySelector('#dashStorage').onclick=function(){showView('storage')};
     document.querySelector('#dashNew').onclick=function(){document.querySelector('#modal').classList.add('show');const n=document.querySelector('#newNote');if(n)n.value=studioSettings.default_client_note||''};
-    const hc=document.querySelector('#heroCopy');if(hc)hc.onclick=function(){navigator.clipboard.writeText(hc.dataset.link).then(function(){toast('Client link copied')}).catch(function(){toast(hc.dataset.link)})};
+    const hc=document.querySelector('#heroCopy');if(hc)hc.onclick=async function(){let renewed=false;try{renewed=await renewExpiredLink(featured)}catch(e){return toast(e.message)}navigator.clipboard.writeText(hc.dataset.link).then(function(){toast(renewed?'Expired link renewed and copied':'Client link copied')}).catch(function(){toast(hc.dataset.link)})};
     c.querySelectorAll('[data-open-project]').forEach(function(b){b.onclick=function(){if(b.dataset.openProject)openProjectFromDashboard(b.dataset.openProject)}});
   }catch(e){c.innerHTML='<div class="adm-empty">'+esc(e.message)+'</div>'}
 }
@@ -2772,7 +2772,15 @@ async function clientEmailGate(token,initialMessage){
   input.addEventListener('keydown',e=>{if(e.key==='Enter')submit()});
   setTimeout(()=>input.focus(),50);
 }
+// Copying a link that has run out renews it first, keeping the same address.
+async function renewExpiredLink(p){
+ if(!p?.expires_at||new Date(p.expires_at).getTime()>=Date.now())return false;
+ const d=await api('/api/projects/'+encodeURIComponent(p.id)+'/renew-link',{method:'POST'});
+ p.expires_at=d.project.expires_at;
+ return true;
+}
 async function clientView(token){
+ let galleryLogo=LOGO;
  try{
   let d;
   try{
@@ -2781,7 +2789,7 @@ async function clientView(token){
     if(e&&e.status===401&&e.code==='CLIENT_EMAIL_REQUIRED'){return clientEmailGate(token,'');}
     throw e;
   }
-  const galleryLogo=d.settings?.branding_logo_url||LOGO;
+  galleryLogo=d.settings?.branding_logo_url||LOGO;
   const files=d.files||[];
   const images=files.filter(f=>/^image\//i.test(f.mime_type||''));
   const videos=files.filter(f=>/^video\//i.test(f.mime_type||''));
