@@ -56,7 +56,6 @@ function register({app,pool,portalUser,portalProjectOwned,safeFolderPath,hashUse
     if(count.rows[0].n>=LOGINS_PER_PROJECT)return res.status(400).json({error:"This project already has "+LOGINS_PER_PROJECT+" FTP logins. Remove one first."});
     const username="cam-"+code(6),password=code(14);
     const r=await pool.query("INSERT INTO ftp_logins(id,project_id,label,folder,username,password_hash) VALUES($1,$2,$3,$3,$4,$5) RETURNING "+COLUMNS,[crypto.randomUUID(),p.id,label,username,await hashUserPassword(password)]);
-    await pool.query("INSERT INTO project_folders(id,project_id,path) VALUES($1,$2,$3) ON CONFLICT(project_id,path) DO NOTHING",[crypto.randomUUID(),p.id,label]);
     res.set("Cache-Control","no-store").json({server,login:r.rows[0],password});
   }));
   app.delete("/api/portal/projects/:id/ftp/:loginId",portalUser,owned("Could not remove the FTP login.",async(p,req,res)=>{

@@ -4,6 +4,7 @@ FTP and FTPS uploads from cameras and other devices, saved straight into File St
 
 - Logins are made in the portal: open a project, then **FTP / Camera**. Each login can only add files to its own folder. It cannot download, delete or see other projects.
 - Files go to the same bucket and `files` table as portal uploads and count against the project owner's storage plan.
+- Each device gets a folder per day, and each file carries the device name, date and time: `EOS R 2026-12-27/EOS R_2026-12-27_14-32-05_IMG_0001.JPG`. The time is when the file started arriving, in `FTP_TIMEZONE` (default Africa/Accra). RAW and JPEG of one shot share the same time. Camera folders such as DCIM/100CANON are left out; other subfolders are kept.
 - A name that is already taken is kept as `NAME (2).JPG`. An interrupted transfer is never saved.
 - Devices must use **passive mode**.
 
