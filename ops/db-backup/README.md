@@ -28,3 +28,4 @@ The nightly restore test covers the database only. It does not check the media f
 The `invoice-db-backup` service in the FBI Invoice Studio Cloud project runs this same job for the live invoice database, which is hosted at Supabase (not the Railway Postgres in that project). It uses the same bucket with `BACKUP_PREFIX=fbi-invoice`, and also sets:
 - BACKUP_SCHEMA = public
 - CHECK_TABLES = app_state payroll_state moolre_payouts
+- PGSSLROOTCERT = /etc/ssl/supabase-root-2021-ca.crt (the connection verifies Supabase's certificate; this root expires in April 2031)
