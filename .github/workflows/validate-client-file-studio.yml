@@ -22,6 +22,8 @@ jobs:
           node-version: 22
       - name: Parse server entry point
         run: node --check server.js
+      - name: Parse FTP code
+        run: for f in ftp-logins.js site/ftp-logins.js ftp-gateway/*.js; do node --check "$f"; done
       - name: Parse portal inline scripts
         run: node scripts/check-inline-scripts.js
       - name: Test playout episode and promo planning

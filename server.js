@@ -1214,6 +1214,7 @@ async function initDb(){
     );
     CREATE INDEX IF NOT EXISTS idx_push_sub_user ON push_subscriptions(user_id);
   `)}catch(e){console.error("Announcements schema failed:",e?.message||e)}
+  await require("./ftp-logins").initSchema(pool);
   // Creative reviews: one review per creative account, shown publicly once approved.
   try{await pool.query(`
     CREATE TABLE IF NOT EXISTS creative_reviews(
@@ -2764,6 +2765,7 @@ app.delete("/api/portal/projects/:id/collaborators/:userId",portalUser,async(req
   res.json({ok:true});
  }catch(e){console.error(e);res.status(500).json({error:"Could not remove collaborator."})}
 });
+require("./ftp-logins").register({app,pool,portalUser,portalProjectOwned,safeFolderPath,hashUserPassword});
 app.get("/api/portal/team",portalUser,async(req,res)=>{
  try{
   const sub=await getCreatorSubscription(req.portalUser.id);
@@ -7352,6 +7354,7 @@ app.get("/share/:token/manifest.webmanifest",async(req,res)=>{
   }
 });
 
+app.get("/ftp-logins.js",(req,res)=>{res.type("application/javascript").set("Cache-Control","public, max-age=300");res.sendFile(path.join(ROOT,"ftp-logins.js"));});
 app.get("/gallery-book.js",(req,res)=>{res.type("application/javascript").set("Cache-Control","public, max-age=300");res.sendFile(path.join(ROOT,"gallery-book.js"));});
 app.get("/live-studio-addon.js",(req,res)=>{res.type("application/javascript").set("Cache-Control","no-store, no-cache, must-revalidate, proxy-revalidate");res.set("Pragma","no-cache");res.set("Expires","0");res.sendFile(path.join(ROOT,"live-studio-addon.js"));});
 app.get("/portal-manifest.webmanifest",(req,res)=>{
