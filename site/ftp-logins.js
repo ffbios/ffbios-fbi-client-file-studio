@@ -7,7 +7,7 @@
   $("#deleteBtn").before(button);
   $("#shareModal").insertAdjacentHTML("beforebegin",
     '<div id="ftpModal" class="modal"><div class="modal-card" role="dialog" aria-labelledby="ftpTitle"><div class="modalhead"><h3 id="ftpTitle">FTP / Camera uploads</h3><div class="grow"></div><button id="closeFtp" class="btn">Close</button></div>'+
-    '<div class="modalbody" style="font-size:13px;line-height:1.5;overflow:auto"><p style="margin-top:0;color:var(--muted)">Give each camera or device its own login. Its files land in this project, in a folder with the device\'s name.</p>'+
+    '<div class="modalbody" style="font-size:13px;line-height:1.5;overflow:auto"><p style="margin-top:0;color:var(--muted)">Give each camera or device its own login. Its files land in this project, in a new folder for each day, such as “EOS R 2026-12-27”. Each file name also gets the device name, date and time.</p>'+
     '<form id="ftpForm" class="sharebox"><input id="ftpLabel" maxlength="60" aria-label="Camera or device name" placeholder="Camera name, e.g. Sony A7 IV"><button id="ftpAdd" class="btn primary">Create login</button></form>'+
     '<div id="ftpNew" aria-live="polite"></div><div id="ftpList" style="margin-top:14px"></div></div></div></div>');
   const base=()=>"/api/portal/projects/"+encodeURIComponent(projectId)+"/ftp";
