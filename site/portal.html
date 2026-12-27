@@ -1138,6 +1138,7 @@ function renderPortalCurrent(){
     document.querySelector("#projectSubtitle").textContent="Select a project folder or create your first one.";
     document.querySelector("#shareBtn").style.display="none";
     document.querySelector("#deleteBtn").style.display="none";
+    if(window.syncFtpButton)syncFtpButton();
     return;
   }
   const files=current.files||[];
@@ -1164,6 +1165,7 @@ function renderPortalCurrent(){
   }
   document.querySelector("#deleteBtn").style.display=current.can_manage?"inline-flex":"none";
   if(!current.can_manage)document.querySelector("#shareBtn").style.display="none";
+  if(window.syncFtpButton)syncFtpButton();
   document.querySelector("#deleteBtn").textContent="Delete Project";
   document.querySelector("#portalPick").disabled=!!current.read_only;
   document.querySelector("#uploadDrop").style.display=current.read_only?"none":"block";
@@ -2529,5 +2531,6 @@ body.creative-studio #studioHeadline{letter-spacing:0}
 body.creative-studio .btn.primary{background:linear-gradient(135deg,#F6D27A 0%,#E9B949 45%,#C99A2E 100%);color:#0A0907;border:0;letter-spacing:.06em}
 body.creative-studio .fbi-ibtn.is-star.is-on{color:#E9B949}
 </style>
+<script src="/ftp-logins.js"></script>
 </body>
 </html>
