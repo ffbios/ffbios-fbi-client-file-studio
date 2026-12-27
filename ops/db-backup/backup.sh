@@ -16,7 +16,10 @@ FILE="/tmp/fbi-postgres-${STAMP}.dump"
 DATABASE_NAME="$(psql --dbname="$DATABASE_URL" --set=ON_ERROR_STOP=1 --tuples-only --no-align --command='SELECT current_database()')"
 [ -n "$DATABASE_NAME" ] || { echo "Unable to identify the source database." >&2; exit 1; }
 echo "Starting PostgreSQL backup archive for database: $DATABASE_NAME"
-pg_dump --dbname="$DATABASE_URL" --format=custom --compress=6 --no-owner --no-acl --file="$FILE"
+# BACKUP_SCHEMA limits the backup to one schema, for hosts such as Supabase that
+# keep their own system schemas in the same database.
+pg_dump --dbname="$DATABASE_URL" --format=custom --compress=6 --no-owner --no-acl \
+  ${BACKUP_SCHEMA:+--schema="$BACKUP_SCHEMA"} --file="$FILE"
 test -s "$FILE"
 pg_restore --list "$FILE" >/dev/null
 
@@ -43,8 +46,11 @@ gosu postgres pg_ctl -D "$RESTORE_DIR/data" -w -l "$RESTORE_DIR/log" \
   -o "-c listen_addresses='' -k $RESTORE_DIR/socket" start >/dev/null
 trap 'gosu postgres pg_ctl -D "$RESTORE_DIR/data" -m immediate stop >/dev/null 2>&1 || true' EXIT
 gosu postgres createdb -h "$RESTORE_DIR/socket" restored
+if pg_restore --list "$FILE" | grep -q ' SCHEMA - public '; then
+  gosu postgres psql -h "$RESTORE_DIR/socket" -d restored -qc 'DROP SCHEMA public'
+fi
 gosu postgres pg_restore -h "$RESTORE_DIR/socket" --dbname=restored --no-owner --no-acl --exit-on-error "$FILE"
-for TABLE in users projects files; do
+for TABLE in ${CHECK_TABLES:-users projects files}; do
   LIVE="$(psql --dbname="$DATABASE_URL" -tAc "SELECT count(*) FROM $TABLE")"
   COPY="$(gosu postgres psql -h "$RESTORE_DIR/socket" -d restored -tAc "SELECT count(*) FROM $TABLE")"
   echo "Restore test: $TABLE has $COPY rows in the backup, $LIVE live."
