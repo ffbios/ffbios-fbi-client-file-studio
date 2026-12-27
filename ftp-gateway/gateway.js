@@ -7,6 +7,8 @@ const {createStore}=require("./store");
 const PASV_WAIT_MS=15000;        // how long a device has to open its data connection
 const CONTROL_IDLE_MS=10*60000;  // cameras often stay logged in between shots
 const DATA_IDLE_MS=2*60000;
+const SETTLE_MS=1500;            // see confirmComplete
+const STALL_MS=20000;
 const MAX_SESSIONS=200;
 const MAX_LOGIN_TRIES=3;
 
@@ -243,6 +245,17 @@ class Session{
       this.srv.data.release(slot);
     }
   }
+  // Railway's proxy turns a broken data connection into a normal end, which FTP
+  // reads as "file complete". A device that really finished ends right after its
+  // last byte and stays connected for our reply, so check both before saving.
+  async confirmComplete(lastByteAt,signal){
+    const ended=Date.now();
+    if(ended-lastByteAt>STALL_MS)throw new Error("data stalled before it ended");
+    return async()=>{
+      await new Promise(r=>setTimeout(r,Math.max(0,ended+SETTLE_MS-Date.now())));
+      if(signal.aborted||this.closed)throw new Error("device disconnected");
+    };
+  }
   async list(cmd,p){
     const entries=await this.srv.store.list(this.login,p);
     const text=entries.map(e=>cmd==="NLST"?e.name:cmd==="MLSD"?"type="+(e.dir?"dir":"file")+";"+(e.dir?"":"size="+e.size+";")+"modify="+stamp(e.time)+"; "+e.name:listLine(e)).map(l=>l+"\r\n").join("");
@@ -260,17 +273,18 @@ class Session{
     if(!quota.active)return this.reply(552,"The storage plan is not active.");
     if(quota.available<=0)return this.reply(552,"Storage is full.");
     await this.withData(async(sock,signal)=>{
-      const hash=crypto.createHash("sha256");let bytes=0;
+      const hash=crypto.createHash("sha256");let bytes=0,lastByteAt=Date.now();
       const meter=new Transform({highWaterMark:1024*1024,transform(c,_e,cb){
-        bytes+=c.length;
+        bytes+=c.length;lastByteAt=Date.now();
         if(bytes>quota.available)return cb(Object.assign(new Error("Storage is full."),{code:"QUOTA"}));
         hash.update(c);cb(null,c);
       }});
       const up=store.beginUpload(login,p,meter);
       up.done.catch(()=>{});
       try{
-        await Promise.all([pipeline(sock,meter,{signal}),up.done]);
+        const [settled]=await Promise.all([pipeline(sock,meter,{signal}).then(()=>this.confirmComplete(lastByteAt,signal)),up.done]);
         if(!bytes)throw Object.assign(new Error("No data received."),{code:"EMPTY"});
+        await settled();
         const file=await store.finishUpload(login,up,bytes,hash.digest("hex"));
         this.uploaded.set(p,file.id);
         console.log("FTP upload saved: "+bytes+" bytes, login "+login.id);
