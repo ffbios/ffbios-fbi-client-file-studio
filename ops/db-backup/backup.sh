@@ -33,18 +33,37 @@ if [ "$SIZE" -le 0 ]; then
   exit 1
 fi
 
-# Retain 14 days of backups; cleanup is scoped to this backup prefix only.
-NOW_EPOCH="$(date -u +%s)"
-CUTOFF=$((NOW_EPOCH - 14 * 24 * 60 * 60))
-LISTING="$(aws s3 ls "s3://${S3_BUCKET}/postgres/${BACKUP_PREFIX}/" --recursive \
-  --endpoint-url "$S3_ENDPOINT" --region "$AWS_DEFAULT_REGION")"
-printf '%s\n' "$LISTING" | while read -r OBJECT_DATE OBJECT_TIME OBJECT_SIZE OBJECT_KEY; do
-  [ -n "$OBJECT_KEY" ] || continue
-  OBJECT_EPOCH="$(date -u -d "$OBJECT_DATE $OBJECT_TIME" +%s 2>/dev/null || printf '0')"
-  if [ "$OBJECT_EPOCH" -gt 0 ] && [ "$OBJECT_EPOCH" -lt "$CUTOFF" ]; then
-    aws s3 rm "s3://${S3_BUCKET}/${OBJECT_KEY}" \
-      --endpoint-url "$S3_ENDPOINT" --region "$AWS_DEFAULT_REGION" --only-show-errors
+# Prove the backup can be restored: load it into a throwaway server inside this container.
+RESTORE_DIR=/tmp/restore-test
+rm -rf "$RESTORE_DIR"
+mkdir -p "$RESTORE_DIR/socket"
+chown -R postgres "$RESTORE_DIR" "$FILE"
+gosu postgres initdb -D "$RESTORE_DIR/data" --encoding=UTF8 --locale=C --auth=trust >/dev/null
+gosu postgres pg_ctl -D "$RESTORE_DIR/data" -w -l "$RESTORE_DIR/log" \
+  -o "-c listen_addresses='' -k $RESTORE_DIR/socket" start >/dev/null
+trap 'gosu postgres pg_ctl -D "$RESTORE_DIR/data" -m immediate stop >/dev/null 2>&1 || true' EXIT
+gosu postgres createdb -h "$RESTORE_DIR/socket" restored
+gosu postgres pg_restore -h "$RESTORE_DIR/socket" --dbname=restored --no-owner --no-acl --exit-on-error "$FILE"
+for TABLE in users projects files; do
+  LIVE="$(psql --dbname="$DATABASE_URL" -tAc "SELECT count(*) FROM $TABLE")"
+  COPY="$(gosu postgres psql -h "$RESTORE_DIR/socket" -d restored -tAc "SELECT count(*) FROM $TABLE")"
+  echo "Restore test: $TABLE has $COPY rows in the backup, $LIVE live."
+  if [ "$LIVE" -gt 0 ] && [ "$COPY" -eq 0 ]; then
+    echo "Restore test failed: $TABLE is empty in the backup." >&2
+    exit 1
   fi
 done
 
-echo "PostgreSQL backup verified: s3://${S3_BUCKET}/${KEY} (${SIZE} bytes)."
+# Keep the newest ${KEEP_BACKUPS} backups of this prefix, however old they are, so
+# a job that was off for a while never deletes the only copies that are left.
+KEEP="${KEEP_BACKUPS:-14}"
+aws s3 ls "s3://${S3_BUCKET}/postgres/${BACKUP_PREFIX}/" \
+  --endpoint-url "$S3_ENDPOINT" --region "$AWS_DEFAULT_REGION" \
+  | awk '$4 ~ /^[0-9]+T[0-9]+Z\.dump$/ {print $4}' | sort -r | tail -n "+$((KEEP + 1))" \
+  | while read -r OLD; do
+      aws s3 rm "s3://${S3_BUCKET}/postgres/${BACKUP_PREFIX}/${OLD}" \
+        --endpoint-url "$S3_ENDPOINT" --region "$AWS_DEFAULT_REGION" --only-show-errors
+      echo "Removed old backup ${OLD}."
+    done
+
+echo "PostgreSQL backup verified and restored: s3://${S3_BUCKET}/${KEY} (${SIZE} bytes)."
